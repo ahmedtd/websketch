@@ -37,6 +37,12 @@ deploy can mix old and new files.
 - **Undo and redo:** Ctrl+Z and Ctrl+Shift+Z.
 - **Files:** Ctrl+S saves, Ctrl+Shift+S saves as a new file, Ctrl+O opens.
 - **Layers:** double-click a layer's name to rename it.
+- **Guides:** pick one at the bottom of the window. `S` turns snapping on and off:
+  strokes then follow the shape, or whichever perspective line is closest to the
+  way the pen has gone. `G` turns on and off dragging the guide's points; turn
+  it off to start a stroke right on top of one. The arrow on one- and two-point
+  perspectives sets which way is up. Guides are saved
+  with the sketch, but never appear in exports.
 
 The sketch is also autosaved in the browser, in one tab at a time. The file
 format is described in `webui/static/sketch-file.js`.

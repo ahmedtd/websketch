@@ -13,6 +13,10 @@
 //     "pixelFormat": "rgba8-premultiplied",
 //     "encoding": "gzip",
 //     "view": {"x": 0, "y": 0, "scale": 1},
+//     "guides": {
+//       "active": "line",
+//       "settings": {"line": {"points": [{"x": 0, "y": 0}, {"x": 9, "y": 9}], "snap": true, "up": 0}}
+//     },
 //     "activeLayer": 0,
 //     "layers": [{
 //       "name": "Layer 1", "visible": true, "opacity": 1,
@@ -24,9 +28,12 @@
 // (x * 256, y * 256).  Its offsets are where its data begins and ends, counted
 // from the end of the header.  Once decompressed, that is 256 rows of 256
 // pixels.  Places with no tile are empty.
+//
+// The guides are described in guides.js.  Older files don't have them.
 
 import {gunzip, gzip} from './compress.js';
 import {newLayer} from './engine.js';
+import {validGuides} from './guides.js';
 import {TILE_SIZE, tileKey} from './tiles.js';
 import {MAX_SCALE, MIN_SCALE} from './view.js';
 
@@ -54,11 +61,12 @@ export function* batches(list, size) {
 
 // writeSketch resolves to a Blob holding the engine's sketch as it is now, even
 // if drawing continues meanwhile.
-export function writeSketch(engine, view) {
+export function writeSketch(engine, view, guides) {
   const layers = engine.layers.map(({name, visible, opacity, tiles}) =>
     ({name, visible, opacity, tiles: Array.from(tiles.values())}));
   const activeLayer = engine.layers.indexOf(engine.activeLayer);
   const {x, y, scale} = view;
+  const savedGuides = structuredClone(guides.toJSON());
 
   return engine.holdTiles(async () => {
     const data = [];
@@ -80,7 +88,7 @@ export function writeSketch(engine, view) {
     }
 
     const header = new TextEncoder().encode(
-        JSON.stringify({...FIXED, view: {x, y, scale}, activeLayer, layers: headerLayers}));
+        JSON.stringify({...FIXED, view: {x, y, scale}, guides: savedGuides, activeLayer, layers: headerLayers}));
     const length = new DataView(new ArrayBuffer(8));
     length.setBigUint64(0, BigInt(header.length), true);
     return new Blob([length.buffer, header, ...data], {type: 'application/x-websketch'});
@@ -111,9 +119,10 @@ export async function readHeader(blob) {
     require(header[field] === FIXED[field], `unknown ${field}`);
   }
 
-  const {view, layers, activeLayer} = header;
+  const {view, guides, layers, activeLayer} = header;
   require(view && Number.isFinite(view.x) && Number.isFinite(view.y) &&
           view.scale >= MIN_SCALE && view.scale <= MAX_SCALE, 'bad view');
+  require(guides === undefined || validGuides(guides), 'bad guides');
   require(Array.isArray(layers) && layers.length >= 1 && layers.length <= MAX_LAYERS, 'bad list of layers');
   require(Number.isInteger(activeLayer) && activeLayer >= 0 && activeLayer < layers.length, 'bad active layer');
 
@@ -138,12 +147,12 @@ export async function readHeader(blob) {
 }
 
 // readSketch replaces the engine's sketch with the one in blob, and resolves to
-// its view.  If it throws, the sketch is unchanged.
+// its {view, guides}, where guides may be undefined.  If it throws, the sketch is unchanged.
 export async function readSketch(engine, blob) {
   const {header, dataStart} = await readHeader(blob);
   await loadSketch(engine, header.layers, header.activeLayer, ({offsets: [begin, end]}) =>
     blob.slice(dataStart + begin, dataStart + end));
-  return header.view;
+  return {view: header.view, guides: header.guides};
 }
 
 // loadSketch replaces the engine's sketch with layers described as in a file's

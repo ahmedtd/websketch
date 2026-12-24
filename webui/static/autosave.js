@@ -41,9 +41,10 @@ export class Autosave {
   //   'saved'    everything is saved
   //   'failed'   the last save failed
   // and a message for the user, if there is one.
-  constructor(engine, view, onStatus, name = 'websketch') {
+  constructor(engine, view, guides, onStatus, name = 'websketch') {
     this.engine = engine;
     this.view = view;
+    this.guides = guides;
     this.onStatus = onStatus;
     this.name = name;
     this.database = null;
@@ -106,6 +107,7 @@ export class Autosave {
       return blob;
     });
     Object.assign(this.view, sketch.view);
+    this.guides.load(sketch.guides);
     return true;
   }
 
@@ -149,6 +151,7 @@ export class Autosave {
     const all = [];
     const sketch = {
       view: {x: view.x, y: view.y, scale: view.scale},
+      guides: structuredClone(this.guides.toJSON()),
       activeLayer: engine.layers.indexOf(engine.activeLayer),
       layers: engine.layers.map(({name, visible, opacity, tiles}) => {
         all.push(...tiles.values());

@@ -28,11 +28,16 @@ export function tiltOf(ev) {
 
 // attachInput listens for input on canvas.  actions has:
 //   beginStroke(eraser), extendStroke(x, y, pressure, tiltX, tiltY), endStroke(),
-//   cancelStroke(), hover(x, y) with no arguments when the pointer has left
+//   cancelStroke()
+//   hover(x, y), with no arguments when the pointer has left, which returns
+//     whether there is something to grab there
+//   grab(x, y), which returns whether it did, then dragTo(x, y) and drop()
 //   panBy(dx, dy), zoomBy(factor, x, y)
 // with positions in canvas pixels.  It returns a function that stops listening.
 export function attachInput(canvas, actions) {
   let drawing = null;           // The id of the pointer that is drawing.
+  let dragging = null;          // The id of the pointer that grabbed something.
+  let canGrab = false;          // Whether the pointer is over something to grab.
   let panning = null;           // {id, x, y} of the pointer that is panning.
   const touches = new Map();    // {x, y}, by pointer id.
   let spaceHeld = false;
@@ -45,19 +50,19 @@ export function attachInput(canvas, actions) {
   };
 
   const updateCursor = () => {
-    canvas.style.cursor = panning ? 'grabbing' : spaceHeld ? 'grab' : 'crosshair';
+    canvas.style.cursor = panning || dragging !== null ? 'grabbing' : spaceHeld || canGrab ? 'grab' : 'crosshair';
   };
 
   const down = ev => {
     ev.preventDefault();
     if (ev.pointerType === 'touch') {
-      if (drawing === null && ev.timeStamp - lastPenTime > PALM_MS) {
+      if (drawing === null && dragging === null && ev.timeStamp - lastPenTime > PALM_MS) {
         canvas.setPointerCapture(ev.pointerId);
         touches.set(ev.pointerId, position(ev));
       }
       return;
     }
-    if (drawing !== null || panning) {
+    if (drawing !== null || dragging !== null || panning) {
       return;
     }
     touches.clear();
@@ -65,6 +70,11 @@ export function attachInput(canvas, actions) {
     const {x, y} = position(ev);
     if ((ev.button !== 0 && ev.button !== ERASER_BUTTON) || spaceHeld) {
       panning = {id: ev.pointerId, x, y};
+      updateCursor();
+      return;
+    }
+    if (ev.button === 0 && actions.grab(x, y)) {
+      dragging = ev.pointerId;
       updateCursor();
       return;
     }
@@ -79,9 +89,13 @@ export function attachInput(canvas, actions) {
     }
     if (ev.pointerType !== 'touch') {
       const {x, y} = position(ev);
-      actions.hover(x, y);
+      canGrab = actions.hover(x, y);
+      updateCursor();
     }
-    if (ev.pointerId === drawing) {
+    if (ev.pointerId === dragging) {
+      const {x, y} = position(ev);
+      actions.dragTo(x, y);
+    } else if (ev.pointerId === drawing) {
       for (const sample of samplesOf(ev)) {
         const {x, y} = position(sample);
         actions.extendStroke(x, y, sample.pressure, ...tiltOf(sample));
@@ -111,6 +125,10 @@ export function attachInput(canvas, actions) {
       } else {
         actions.endStroke();
       }
+    } else if (ev.pointerId === dragging) {
+      dragging = null;
+      actions.drop();
+      updateCursor();
     } else if (panning && ev.pointerId === panning.id) {
       panning = null;
       updateCursor();

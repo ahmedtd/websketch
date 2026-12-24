@@ -6,6 +6,8 @@ import {makeBrush} from './brushes.js';
 import {Engine, segmentNearTile} from './engine.js';
 import {exportJPEG, exportSize, renderRegion} from './export-jpeg.js';
 import {openGPU} from './gpu.js';
+import {clipLine} from './guide-overlay.js';
+import {Guides, linesFrom, shapeOf} from './guides.js';
 import {tiltOf} from './input.js';
 import {readHeader, readSketch, writeSketch} from './sketch-file.js';
 import {Spray} from './spray.js';
@@ -44,6 +46,9 @@ function drawLine(engine, points, pressure = 0.5, brush = PENCIL) {
     engine.extendStroke(x, y, pressure);
   }
 }
+
+// Where to put guides that are used for the first time.
+const AREA = {x: 0, y: 0, width: 1000, height: 1000};
 
 // screenshot returns the pixels engine draws for view, and a function that gives
 // the darkness (0 to 255) of one of them.
@@ -410,12 +415,179 @@ async function sameSketch(a, b) {
   }
 }
 
+test('changes to a layer undo, with a whole drag of the slider at once', async () => {
+  const engine = await Engine.create(device, FORMAT);
+  const layer = engine.activeLayer;
+  const now = () => [layer.name, layer.visible, layer.opacity];
+  engine.updateLayer(layer, {name: 'Ink'});
+  for (const opacity of [0.9, 0.7, 0.4]) {
+    engine.updateLayer(layer, {opacity});
+  }
+  engine.finishUpdate();
+  engine.updateLayer(layer, {opacity: 0.2});
+  engine.updateLayer(layer, {visible: false});
+  const states = [now()];
+  while (engine.undo()) {
+    states.push(now());
+  }
+  equal(states, [['Ink', false, 0.2], ['Ink', true, 0.2], ['Ink', true, 0.4], ['Ink', true, 1], ['Layer 1', true, 1]],
+        'states while undoing');
+  while (engine.redo()) {}
+  equal(now(), ['Ink', false, 0.2], 'after redoing everything');
+
+  // A change made after undoing is a new one.
+  engine.undo();
+  engine.updateLayer(layer, {opacity: 0.6});
+  engine.undo();
+  equal(now(), ['Ink', true, 0.2], 'after undoing a change that followed an undo');
+});
+
+test('a perspective stroke follows the line closest to how the pen moved', () => {
+  const guides = new Guides();
+  guides.use('perspective2', AREA);
+  guides.movePoint(0, 0, 0);
+  guides.movePoint(1, 1000, 0);
+  equal(guides.follow(10), null, 'following without snap');
+  guides.current.snap = true;
+
+  const stroke = (...points) => {
+    const follower = guides.follow(10);
+    return [...points.flatMap(([x, y]) => follower.add(x, y, 0.5, 0, 0)), ...follower.finish()];
+  };
+  // The start is on both diagonals: one leads to each vanishing point.
+  const distanceTo = (sx, [x, y]) => Math.abs(sx * (x - 500) - (y - 500)) / Math.SQRT2;
+  const left = stroke([500, 500], [497, 498], [480, 470], [300, 330]);
+  equal(left.length, 4, 'samples');
+  left.forEach(p => check(distanceTo(1, p) < 1e-9, `(${p}) is off the line to the left`));
+  check(Math.hypot(left[3][0] - 315, left[3][1] - 315) < 1e-9, 'not the nearest point on the line');
+  // A wobble at the start points the wrong way, but the whole stroke doesn't.
+  const wobbly = guides.follow(10);
+  equal(wobbly.add(500, 500, 0.5, 0, 0), [], 'before choosing');
+  wobbly.add(488, 511, 0.5, 0, 0).forEach(p => check(distanceTo(-1, p) < 1e-9, `(${p}) is off the first line`));
+  const again = wobbly.add(470, 470, 0.5, 0, 0);
+  check(wobbly.restart, 'did not start again');
+  equal(again.length, 3, 'samples after starting again');
+  again.forEach(p => check(distanceTo(1, p) < 1e-9, `(${p}) is off the second line`));
+  equal(wobbly.add(490, 480, 0.5, 0, 0).length, 1, 'samples after going back');
+  check(!wobbly.restart, 'started again on the way back');
+  // Away from a vanishing point is still along its line.
+  stroke([500, 500], [470, 540]).forEach(p => check(distanceTo(-1, p) < 1e-9, `(${p}) is off the line to the right`));
+
+  equal(stroke([500, 500], [502, 400])[1], [500, 400, 0.5, 0, 0], 'end of an upward stroke');
+  equal(stroke([5, 6], [6, 6]), [[5, 6, 0.5, 0, 0], [5, 6, 0.5, 0, 0]], 'a dot');
+  // One vanishing point is under the pen, so only the other can be followed.
+  equal(stroke([0, 0], [50, 40])[1].slice(0, 2), [50, 0], 'end of a stroke from a vanishing point');
+});
+
+test('one- and two-point perspectives have an up direction, which settles upright', () => {
+  const guides = new Guides();
+  const axes = () => linesFrom(guides.active, guides.current, {x: 7, y: 7}).filter(line => line.axis)
+      .map(({axis, dx, dy}) => [axis, Math.round(dx * 1000), Math.round(dy * 1000) + 0]);
+  guides.use('perspective1', AREA);
+  guides.movePoint(0, 100, 100);
+  equal(axes(), [['up', 0, -1000], ['across', 1000, 0]], 'axes at first');
+  guides.pointUpAt(150, 50);
+  equal(axes(), [['up', 707, -707], ['across', 707, 707]], 'axes when leaning');
+  guides.pointUpAt(105, 0);
+  equal(guides.current.up, 0, 'up, when nearly upright');
+  guides.pointUpAt(100, 100);
+  equal(guides.current.up, 0, 'up, after pointing nowhere');
+
+  guides.use('perspective2', AREA);
+  guides.movePoint(0, 0, 0);
+  guides.movePoint(1, 200, 100);
+  equal(guides.arrow(10), {from: {x: 100, y: 50}, to: {x: 100, y: 40}}, 'arrow');
+  guides.pointUpAt(0, 50);
+  equal(axes(), [['up', -1000, 0]], 'axes when sideways');
+  guides.center(AREA);
+  equal(guides.current.up, 0, 'up, after centering');
+  guides.use('perspective3', AREA);
+  equal([axes(), guides.arrow(10)], [[], null], 'three-point');
+
+  guides.load({active: 'line', settings: {line: {points: [], snap: true, axes: false}}});
+  equal(guides.current, {points: [], snap: true, up: 0}, 'a guide saved without an up direction');
+});
+
+test('strokes stay on lines, circles and curves', () => {
+  const shapes = {
+    line: [{x: 100, y: 100}, {x: 900, y: 500}],
+    circle: [{x: 500, y: 300}, {x: 900, y: 300}],
+    bezier: [{x: 100, y: 500}, {x: 200, y: -300}, {x: 800, y: -300}, {x: 900, y: 500}],
+  };
+  for (const [kind, points] of Object.entries(shapes)) {
+    const guides = new Guides();
+    guides.use(kind, AREA);
+    guides.current.points = points;
+    const shape = shapeOf(kind, points);
+    const follower = guides.follow(10);
+    const path = new StrokePath();
+    const segments = [];
+    // A few samples, far apart and some way off.
+    for (const [x, y] of [[90, 480], [260, 60], [500, -80], [760, 70], [930, 520]]) {
+      follower.add(x, y, 0.5, 0, 0).forEach(sample => segments.push(...path.add(...sample)));
+    }
+    segments.push(...path.finish());
+    let length = 0;
+    for (const {a, b} of segments) {
+      length += Math.hypot(b.x - a.x, b.y - a.y);
+      const middle = {x: (a.x + b.x) / 2, y: (a.y + b.y) / 2};
+      const on = shape.at(shape.nearest(middle, null));
+      check(Math.hypot(on.x - middle.x, on.y - middle.y) < 0.2, `strayed from the ${kind} at ${middle.x}, ${middle.y}`);
+    }
+    check(length > 500, `the stroke on the ${kind} is only ${length} long`);
+  }
+});
+
+test('a stroke around a circle goes all the way, and never cuts across', () => {
+  const shape = shapeOf('circle', [{x: 0, y: 0}, {x: 100, y: 0}]);
+  let t = null;
+  for (let i = 0; i <= 80; i++) {
+    t = shape.nearest({x: 90 * Math.cos(i / 10), y: 90 * Math.sin(i / 10)}, t);
+  }
+  check(Math.abs(t - 8) < 1e-9, `went ${t} radians, not 8`);
+});
+
+test('a stroke does not jump between the parts of a curve that crosses itself', () => {
+  // A loop, whose two arms cross at x = 500.
+  const shape = shapeOf('bezier', [{x: 100, y: 500}, {x: 1300, y: -300}, {x: -300, y: -300}, {x: 900, y: 500}]);
+  let t = shape.nearest(shape.at(0.05), null);
+  for (let i = 5; i <= 95; i++) {
+    const next = shape.nearest(shape.at(i / 100), t);
+    check(Math.abs(next - i / 100) < 0.001, `jumped from ${t} to ${next}`);
+    t = next;
+  }
+});
+
+test('moving a guide’s point takes along the ones that belong to it', () => {
+  const guides = new Guides();
+  guides.use('circle', AREA);
+  guides.movePoint(0, 0, 0);
+  equal(guides.current.points, [{x: 0, y: 0}, {x: 100, y: 0}], 'circle');
+  guides.use('bezier', AREA);
+  const [, b, c, d] = guides.current.points;
+  guides.movePoint(3, d.x + 10, d.y + 20);
+  equal(guides.current.points.slice(1), [b, {x: c.x + 10, y: c.y + 20}, {x: d.x + 10, y: d.y + 20}], 'curve');
+  guides.use('circle', AREA);
+  equal(guides.current.points[0], {x: 0, y: 0}, 'the circle, after using another guide');
+});
+
+test('guide lines are cut off at the edges of the screen', () => {
+  equal(clipLine({x: -1e9, y: 50}, 1, 0, 0, Infinity, 200, 100), 'M0 50L200 50', 'from far away');
+  equal(clipLine({x: 50, y: 50}, 0, 1, 0, 20, 200, 100), 'M50 50L50 70', 'inside');
+  equal(clipLine({x: 50, y: 150}, 1, 0, -Infinity, Infinity, 200, 100), '', 'outside');
+});
+
 test('a saved file opens as the same sketch, and drawing during the save is left out', async () => {
   const engine = await sampleSketch();
   const same = await sampleSketch();
   const view = new View();
   view.zoomTo(2, 100, 50);
-  const saving = writeSketch(engine, view);
+  const guides = new Guides();
+  guides.use('bezier', AREA);
+  guides.use('line', AREA);
+  const wanted = JSON.stringify(guides);
+  const saving = writeSketch(engine, view, guides);
+  guides.movePoint(0, -5, -5);
   engine.history.maxTiles = 0;
   for (let i = 0; i < 5; i++) {
     drawLine(engine, [[0, i], [90000, i]]);
@@ -423,13 +595,21 @@ test('a saved file opens as the same sketch, and drawing during the save is left
   }
   const file = await saving;
   const opened = await Engine.create(device, FORMAT);
-  equal(await readSketch(opened, file), {x: view.x, y: view.y, scale: 2}, 'view');
+  const read = await readSketch(opened, file);
+  equal(read.view, {x: view.x, y: view.y, scale: 2}, 'view');
+  const loaded = new Guides();
+  loaded.load(read.guides);
+  equal(JSON.stringify(loaded), wanted, 'guides');
+  loaded.load(undefined);
+  equal(loaded, new Guides(), 'guides from an older file');
   await sameSketch(same, opened);
   equal(engine.heldTiles.length, 0, 'tiles still held');
 });
 
 test('damaged files are refused, and leave the sketch alone', async () => {
-  const good = new Uint8Array(await (await writeSketch(await sampleSketch(), new View())).arrayBuffer());
+  const guides = new Guides();
+  guides.use('line', AREA);
+  const good = new Uint8Array(await (await writeSketch(await sampleSketch(), new View(), guides)).arrayBuffer());
   const {header, dataStart} = await readHeader(new Blob([good]));
   const withHeader = change => {
     const copy = JSON.parse(JSON.stringify(header));
@@ -454,6 +634,11 @@ test('damaged files are refused, and leave the sketch alone', async () => {
     'no layers': withHeader(h => { h.layers = []; }),
     'bad active layer': withHeader(h => { h.activeLayer = 9; }),
     'bad scale': withHeader(h => { h.view.scale = 0; }),
+    'unknown guide': withHeader(h => { h.guides.active = 'toString'; }),
+    'guide with a missing point': withHeader(h => { h.guides.settings.line.points.pop(); }),
+    'guide point that isn’t a number': withHeader(h => { h.guides.settings.line.points[0].x = null; }),
+    'up direction that isn’t a number': withHeader(h => { h.guides.settings.line.up = 'up'; }),
+    'active guide without settings': withHeader(h => { h.guides.settings = {}; }),
     'negative offset': withHeader(h => { firstTile(h).offsets[0] = -5; }),
     'offset past the end': withHeader(h => { firstTile(h).offsets[1] = 1e12; }),
     'fractional position': withHeader(h => { firstTile(h).x = 0.5; }),
@@ -470,13 +655,16 @@ test('damaged files are refused, and leave the sketch alone', async () => {
   }
   equal(engine.tilePool.free.length % 64, free % 64, 'free slots');
   await readSketch(engine, new Blob([good]));
+  await readSketch(engine, withHeader(h => { delete h.guides; }));
 });
 
 test('autosave restores the sketch, and only writes what changed', async () => {
   const name = 'websketch-test-' + crypto.randomUUID();
   const statuses = [];
   const engine = await sampleSketch();
-  const autosave = new Autosave(engine, new View(), (status, message) => statuses.push(message || status), name);
+  const guides = new Guides();
+  guides.use('circle', AREA);
+  const autosave = new Autosave(engine, new View(), guides, (status, message) => statuses.push(message || status), name);
   check(!await autosave.start(), 'restored a sketch from nowhere');
   await autosave.save();
 
@@ -498,10 +686,11 @@ test('autosave restores the sketch, and only writes what changed', async () => {
   equal(stored, engine.layers.reduce((sum, layer) => sum + layer.tiles.size, 0), 'stored tiles');
 
   // The first one still holds the lock on the name, as another tab would.
-  const other = new Autosave(await Engine.create(device, FORMAT), new View(), () => {}, name);
+  const other = new Autosave(await Engine.create(device, FORMAT), new View(), new Guides(), () => {}, name);
   check(!await other.start() && !other.enabled, 'two tabs are saving to the same place');
   other.database = autosave.database;
   check(await other.restore(), 'nothing was restored');
+  equal(other.guides, guides, 'guides');
   await sameSketch(engine, other.engine);
   autosave.database.close();
   indexedDB.deleteDatabase(name);

@@ -9,6 +9,8 @@ import {exportJPEG} from './export-jpeg.js';
 import {FILE_TYPES, pickSaveTarget, pickSketch} from './files.js';
 import {openGPU} from './gpu.js';
 import {attachInput} from './input.js';
+import {GuideOverlay, grabPoints, handleAt} from './guide-overlay.js';
+import {Guides} from './guides.js';
 import {readSketch, writeSketch} from './sketch-file.js';
 import {View} from './view.js';
 
@@ -17,23 +19,27 @@ const ZOOM_STEP = Math.SQRT2;
 // The smallest area worth exporting, in screen pixels.
 const MIN_EXPORT_DRAG = 4;
 
+// How far the pen moves before a stroke picks a perspective line, in CSS pixels.
+const PICK_LINE_AFTER = 8;
+
 export class Sketch {
-  // start runs a sketch on a canvas.  cursor and selection are elements to place
-  // over it.  onChange is called with a new state for the UI whenever it
+  // start runs a sketch on a canvas.  cursor, selection and guideLayer (an <svg>)
+  // are elements to place over it.  onChange is called with a new state for the UI whenever it
   // changes; see currentState.
-  static async start(canvas, cursor, selection, onChange) {
+  static async start(canvas, cursor, selection, guideLayer, onChange) {
     const {device} = await openGPU();
     const format = navigator.gpu.getPreferredCanvasFormat();
     const engine = await Engine.create(device, format);
-    const sketch = new Sketch(canvas, cursor, selection, onChange, device, engine);
+    const sketch = new Sketch(canvas, cursor, selection, guideLayer, onChange, device, engine);
     await sketch.run(format);
     return sketch;
   }
 
-  constructor(canvas, cursor, selection, onChange, device, engine) {
+  constructor(canvas, cursor, selection, guideLayer, onChange, device, engine) {
     this.canvas = canvas;
     this.cursor = cursor;
     this.selection = selection;
+    this.guideOverlay = new GuideOverlay(guideLayer);
     this.onChange = onChange;
     this.device = device;
     this.engine = engine;
@@ -42,6 +48,11 @@ export class Sketch {
     this.stopped = false;
     this.frame = 0;
     this.pointer = null;       // Where the pen or mouse is, in canvas pixels.
+
+    this.guides = new Guides();
+    this.adjustGuide = true;   // Whether the guide's points can be moved.
+    this.follower = null;      // What keeps the current stroke on the guide.
+    this.dragged = null;       // {index, dx, dy} of the one of grabPoints being moved.
 
     this.tool = 'pencil';
     this.color = '#212121';
@@ -57,7 +68,7 @@ export class Sketch {
     this.saveTarget = null;    // The file to save to, from pickSaveTarget.
     this.unsaved = false;      // Whether there are changes not in a file.
     this.exporting = null;     // {rect}, while choosing what to export.
-    this.autosave = new Autosave(engine, this.view, (status, message) => {
+    this.autosave = new Autosave(engine, this.view, this.guides, (status, message) => {
       this.autosaveStatus = status;
       if (message) {
         this.message = message;
@@ -144,6 +155,9 @@ export class Sketch {
       fileName: this.saveTarget ? this.saveTarget.name : '',
       unsaved: this.unsaved,
       exporting: this.exporting,
+      guide: this.guides.active,
+      snap: Boolean(this.guides.current && this.guides.current.snap),
+      adjustGuide: this.adjustGuide,
     };
   }
 
@@ -190,6 +204,7 @@ export class Sketch {
     this.engine.draw(this.context.getCurrentTexture().createView(), canvas.width, canvas.height, view);
     this.placeCursor();
     this.placeSelection();
+    this.placeGuide();
   }
 
   cssScale() {
@@ -221,6 +236,34 @@ export class Sketch {
     }
   }
 
+  placeGuide() {
+    const {view, follower, pointer} = this;
+    const pen = follower && follower.at || pointer && view.toWorld(pointer.x, pointer.y);
+    this.guideOverlay.draw(this.exporting ? null : this.guides, {
+      toScreen: p => this.toScreen(p),
+      scale: view.scale * this.cssScale(),
+      pen: this.dragged ? null : pen,
+      line: follower && follower.line || null,
+      adjust: this.adjustGuide,
+    });
+  }
+
+  // toScreen turns a world position into CSS pixels.
+  toScreen({x, y}) {
+    const scale = this.view.scale * this.cssScale();
+    return {x: (x - this.view.x) * scale, y: (y - this.view.y) * scale};
+  }
+
+  // guidePointAt returns the index of the one of grabPoints at a position in
+  // canvas pixels, or -1.
+  guidePointAt(x, y) {
+    if (!this.guides.current || !this.adjustGuide || this.exporting || this.busy) {
+      return -1;
+    }
+    const scale = this.cssScale();
+    return handleAt(grabPoints(this.guides, this.view.scale * scale).map(p => this.toScreen(p)), x * scale, y * scale);
+  }
+
   // Input.
 
   inputActions() {
@@ -230,6 +273,36 @@ export class Sketch {
       hover: (x, y) => {
         this.pointer = x === undefined ? null : {x, y};
         this.placeCursor();
+        this.placeGuide();
+        return x !== undefined && !engine.stroke && this.guidePointAt(x, y) >= 0;
+      },
+      grab: (x, y) => {
+        const index = this.guidePointAt(x, y);
+        if (index < 0) {
+          return false;
+        }
+        // Keep the point the same distance from the pen, so it doesn't jump.
+        const point = grabPoints(this.guides, view.scale * this.cssScale())[index];
+        const world = view.toWorld(x, y);
+        this.dragged = {index, dx: point.x - world.x, dy: point.y - world.y};
+        return true;
+      },
+      dragTo: (x, y) => {
+        if (!this.guides.current) {
+          return;
+        }
+        const {index, dx, dy} = this.dragged;
+        const world = view.toWorld(x, y);
+        if (index < this.guides.current.points.length) {
+          this.guides.movePoint(index, world.x + dx, world.y + dy);
+        } else {
+          this.guides.pointUpAt(world.x + dx, world.y + dy);
+        }
+        this.placeGuide();
+      },
+      drop: () => {
+        this.dragged = null;
+        this.changed();
       },
       beginStroke: eraser => {
         if (this.exporting) {
@@ -245,6 +318,7 @@ export class Sketch {
         }
         const tool = eraser ? 'eraser' : this.tool;
         engine.beginStroke(makeBrush(tool, {...this.toolSettings[tool], color: this.color}));
+        this.follower = this.guides.follow(PICK_LINE_AFTER / this.cssScale() / view.scale);
       },
       extendStroke: (x, y, pressure, tiltX, tiltY) => {
         const world = view.toWorld(x, y);
@@ -260,7 +334,12 @@ export class Sketch {
           }};
           this.redraw();
         } else if (engine.stroke) {
-          engine.extendStroke(world.x, world.y, pressure, tiltX, tiltY);
+          const samples = this.follower ? this.follower.add(world.x, world.y, pressure, tiltX, tiltY) :
+              [[world.x, world.y, pressure, tiltX, tiltY]];
+          if (this.follower && this.follower.restart) {
+            engine.beginStroke(engine.stroke.brush);
+          }
+          samples.forEach(sample => engine.extendStroke(...sample));
           this.redraw();
         }
       },
@@ -274,6 +353,10 @@ export class Sketch {
           this.redraw();
           this.emit();
         } else if (engine.stroke) {
+          if (this.follower) {
+            this.follower.finish().forEach(sample => engine.extendStroke(...sample));
+            this.follower = null;
+          }
           if (engine.endStroke()) {
             this.changed();
           }
@@ -282,6 +365,7 @@ export class Sketch {
       },
       cancelStroke: () => {
         dragStart = null;
+        this.follower = null;
         engine.cancelStroke();
         this.redraw();
       },
@@ -335,10 +419,46 @@ export class Sketch {
     this.emit();
   }
 
+  // Guides.
+
+  // visibleArea returns the part of the sketch on screen.
+  visibleArea() {
+    const {canvas, view} = this;
+    return {x: view.x, y: view.y, width: canvas.width / view.scale, height: canvas.height / view.scale};
+  }
+
+  // setGuide switches to a kind of guide, or to none with null.
+  setGuide(kind) {
+    this.edit(() => {
+      this.guides.use(kind, this.visibleArea());
+      this.adjustGuide = true;
+    });
+  }
+
+  centerGuide() {
+    this.edit(() => this.guides.center(this.visibleArea()));
+  }
+
+  toggleSnap() {
+    this.edit(() => {
+      const guide = this.guides.current;
+      if (!guide) {
+        return false;
+      }
+      guide.snap = !guide.snap;
+    });
+  }
+
+  toggleAdjustGuide() {
+    this.adjustGuide = !this.adjustGuide;
+    this.redraw();
+    this.emit();
+  }
+
   // Editing.  None of this works during a stroke, or while a file is opening.
 
   edit(fn) {
-    if (this.busy || this.engine.stroke) {
+    if (this.busy || this.engine.stroke || this.dragged) {
       return;
     }
     if (fn() !== false) {
@@ -377,11 +497,19 @@ export class Sketch {
     });
   }
 
-  // updateLayer changes a layer's name, visible or opacity.  It can't be undone.
-  updateLayer(id, changes) {
+  // updateLayer changes a layer's name, visible or opacity.  With more set, later
+  // changes to the same thing undo along with this one, until finishUpdate.
+  updateLayer(id, changes, more = false) {
     this.edit(() => {
-      Object.assign(this.engine.layers.find(layer => layer.id === id), changes);
+      this.engine.updateLayer(this.engine.layers.find(layer => layer.id === id), changes);
+      if (!more) {
+        this.engine.finishUpdate();
+      }
     });
+  }
+
+  finishUpdate() {
+    this.engine.finishUpdate();
   }
 
   // Files.
@@ -415,6 +543,7 @@ export class Sketch {
     const layer = newLayer('Layer 1');
     this.engine.replaceSketch([layer], layer);
     Object.assign(this.view, new View());
+    this.guides.load(null);
     this.replaced(null);
     this.redraw();
     this.emit();
@@ -437,7 +566,9 @@ export class Sketch {
       }
       const picked = await pickSketch();
       if (picked) {
-        Object.assign(this.view, await readSketch(this.engine, picked.file));
+        const {view, guides} = await readSketch(this.engine, picked.file);
+        Object.assign(this.view, view);
+        this.guides.load(guides);
         this.replaced(picked.target);
       }
     });
@@ -449,7 +580,7 @@ export class Sketch {
       const target = (!askWhere && this.saveTarget) ||
           await pickSaveTarget(this.saveTarget ? this.saveTarget.name : 'sketch.websketch', FILE_TYPES.sketch);
       if (target) {
-        await target.write(await writeSketch(this.engine, this.view));
+        await target.write(await writeSketch(this.engine, this.view, this.guides));
         this.saveTarget = target;
         this.unsaved = false;
       }

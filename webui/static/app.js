@@ -2,6 +2,7 @@
 
 import {TOOLS} from './brushes.js';
 import {exportSize} from './export-jpeg.js';
+import {GUIDE_KINDS} from './guides.js';
 import {Sketch} from './sketch.js';
 
 const e = React.createElement;
@@ -18,14 +19,16 @@ const Button = ({label, pressed, children, ...props}) =>
                onMouseDown: keepFocus, ...props}, children);
 
 // Slider picks a number.  With log set, equal movements multiply it equally.
-const Slider = ({label, text, value, min, max, log, onChange}) => {
+// onDone is called when a series of changes ends.
+const Slider = ({label, text, value, min, max, log, onChange, onDone}) => {
   const to = log ? Math.log : n => n;
   const from = log ? Math.exp : n => n;
   return e('label', {className: 'slider'},
            e('span', {}, label, e('output', {}, text)),
            e('input', {type: 'range', min: to(min), max: to(max), step: 'any', value: to(value),
                        'aria-valuetext': text,
-                       onChange: ev => onChange(from(Number(ev.target.value))), onPointerUp: dropFocus}));
+                       onChange: ev => onChange(from(Number(ev.target.value))),
+                       onKeyUp: onDone, onBlur: onDone, onPointerUp: dropFocus}));
 };
 
 const percent = n => (n < 0.1 ? (n * 100).toFixed(1) : Math.round(n * 100)) + '%';
@@ -88,7 +91,8 @@ const LayerPanel = ({state, sketch}) => {
            e('ul', {}, state.layers.slice().reverse().map(layer =>
              e(LayerRow, {key: layer.id, layer, active: layer === active, sketch}))),
            e(Slider, {label: 'Layer opacity', text: percent(active.opacity), value: active.opacity, min: 0, max: 1,
-                      onChange: opacity => sketch.updateLayer(active.id, {opacity})}),
+                      onChange: opacity => sketch.updateLayer(active.id, {opacity}, true),
+                      onDone: () => sketch.finishUpdate()}),
            e('div', {className: 'pair'},
              e(Button, {label: 'Add a layer', onClick: () => sketch.addLayer()}, 'Add'),
              e(Button, {label: 'Delete the layer', disabled: state.layers.length === 1,
@@ -118,6 +122,23 @@ const ZoomBar = ({state, sketch}) =>
     e(Button, {label: 'Zoom out (−)', onClick: () => sketch.zoomOut()}, '−'),
     e(Button, {label: 'Zoom to 100% (0)', onClick: () => sketch.zoomTo(1)}, percent(state.scale)),
     e(Button, {label: 'Zoom in (+)', onClick: () => sketch.zoomIn()}, '+'));
+
+const GuidePanel = ({state, sketch}) => {
+  return e('section', {className: 'panel guides', 'aria-label': 'Guide'},
+           e('select', {'aria-label': 'Guide', title: 'Guide', value: state.guide || '',
+                        onChange: ev => {
+                          sketch.setGuide(ev.target.value || null);
+                          ev.target.blur();
+                        }},
+             e('option', {value: ''}, 'No guide'),
+             Object.entries(GUIDE_KINDS).map(([id, {name}]) => e('option', {key: id, value: id}, name))),
+           !state.guide ? null : e(React.Fragment, {},
+             e(Button, {label: 'Keep strokes on the guide (S)', pressed: state.snap,
+                        onClick: () => sketch.toggleSnap()}, 'Snap'),
+             e(Button, {label: 'Move the guide by dragging its points (G)', pressed: state.adjustGuide,
+                        onClick: () => sketch.toggleAdjustGuide()}, 'Adjust'),
+             e(Button, {label: 'Bring the guide back into view', onClick: () => sketch.centerGuide()}, 'Center')));
+};
 
 const ExportPanel = ({state, sketch}) => {
   const [scale, setScale] = React.useState(1);
@@ -164,6 +185,8 @@ function shortcut(ev, sketch) {
   case '+': case '=': sketch.zoomIn(); return true;
   case '-': sketch.zoomOut(); return true;
   case '0': sketch.zoomTo(1); return true;
+  case 's': sketch.toggleSnap(); return true;
+  case 'g': sketch.toggleAdjustGuide(); return true;
   case 'escape':
     if (sketch.exporting) {
       sketch.cancelExport();
@@ -177,6 +200,7 @@ const App = () => {
   const canvasRef = React.useRef(null);
   const cursorRef = React.useRef(null);
   const selectionRef = React.useRef(null);
+  const guideRef = React.useRef(null);
   const [sketch, setSketch] = React.useState(null);
   const [state, setState] = React.useState(null);
   const [error, setError] = React.useState('');
@@ -184,7 +208,8 @@ const App = () => {
   React.useEffect(() => {
     let running = null;
     let unmounted = false;
-    Sketch.start(canvasRef.current, cursorRef.current, selectionRef.current, setState).then(started => {
+    Sketch.start(canvasRef.current, cursorRef.current, selectionRef.current, guideRef.current,
+                 setState).then(started => {
       if (unmounted) {
         started.stop();
         return;
@@ -219,11 +244,12 @@ const App = () => {
   const props = {state, sketch};
   return e(React.Fragment, {},
            e('canvas', {ref: canvasRef, className: 'sketch-canvas'}),
+           e('svg', {ref: guideRef, className: 'guide-layer', 'aria-hidden': true}),
            e('div', {ref: selectionRef, className: 'selection', hidden: true}),
            e('div', {ref: cursorRef, className: 'brush-cursor', hidden: true}),
            ready ? e('div', {inert: state.busy ? '' : undefined},
                      e(FileBar, props), e(ToolPanel, props), e(LayerPanel, props), e(ZoomBar, props),
-                     state.exporting ? e(ExportPanel, props) : null) : null,
+                     e(state.exporting ? ExportPanel : GuidePanel, props)) : null,
            e('div', {className: 'messages', role: 'status'},
              state && state.busy ? e('p', {}, state.busy) : null,
              ready && state.message ? e('p', {}, state.message, ' ',

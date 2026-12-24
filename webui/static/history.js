@@ -6,6 +6,9 @@
 //     where before and after are tiles, or null
 //   {kind: 'layers', before, after}
 //     where before and after are {layers, activeLayer}
+//   {kind: 'properties', layer, before, after}
+//     where before and after have the same few of a layer's name, visible and
+//     opacity
 //
 // Entries own the tiles that only they can bring back.
 
@@ -83,6 +86,9 @@ export class History {
 function tilesOnlyIn(entry, side) {
   if (entry.kind === 'tiles') {
     return entry.changes.map(change => change[side]).filter(Boolean);
+  }
+  if (entry.kind === 'properties') {
+    return [];
   }
   const other = entry[side === 'before' ? 'after' : 'before'];
   return entry[side].layers.filter(layer => !other.layers.includes(layer))

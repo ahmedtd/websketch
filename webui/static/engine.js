@@ -134,6 +134,7 @@ export class Engine {
     this.activeLayer = this.layers[0];
     this.stroke = null;
     this.history = new History(tile => this.releaseTile(tile), MAX_UNDO_TILES);
+    this.openChange = null;  // The history entry that updateLayer can add to.
 
     // While holds is above zero, released tiles wait in heldTiles, so that their
     // pixels can still be read.
@@ -359,8 +360,13 @@ export class Engine {
   }
 
   apply(entry, side) {
+    this.openChange = null;
     if (!entry) {
       return false;
+    }
+    if (entry.kind === 'properties') {
+      Object.assign(entry.layer, entry[side]);
+      return true;
     }
     if (entry.kind === 'layers') {
       ({layers: this.layers, activeLayer: this.activeLayer} = entry[side]);
@@ -403,6 +409,25 @@ export class Engine {
     const index = this.layers.indexOf(this.activeLayer);
     const layers = this.layers.filter(layer => layer !== this.activeLayer);
     this.setLayers(layers, layers[Math.max(0, index - 1)]);
+  }
+
+  // updateLayer changes some of a layer's name, visible and opacity.  Changes to
+  // the same ones undo together, until finishUpdate is called.
+  updateLayer(layer, changes) {
+    const open = this.openChange;
+    const keys = Object.keys(changes);
+    if (open && open === this.history.done.at(-1) && open.layer === layer && keys.join() === Object.keys(open.after).join()) {
+      Object.assign(open.after, changes);
+    } else {
+      const before = Object.fromEntries(keys.map(key => [key, layer[key]]));
+      this.openChange = {kind: 'properties', layer, before, after: {...changes}};
+      this.history.push(this.openChange);
+    }
+    Object.assign(layer, changes);
+  }
+
+  finishUpdate() {
+    this.openChange = null;
   }
 
   // moveLayer moves the active layer up (1) or down (-1).
