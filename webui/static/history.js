@@ -1,0 +1,90 @@
+// Undo and redo.
+//
+// Tiles are never modified, only replaced, so undoing is a matter of putting
+// the old ones back.  An entry is one of:
+//   {kind: 'tiles', layer, changes: [{key, before, after}]}
+//     where before and after are tiles, or null
+//   {kind: 'layers', before, after}
+//     where before and after are {layers, activeLayer}
+//
+// Entries own the tiles that only they can bring back.
+
+export class History {
+  // release is called with each tile that can no longer be brought back.
+  // maxTiles limits how many tiles are kept just for undoing.
+  constructor(release, maxTiles) {
+    this.release = release;
+    this.maxTiles = maxTiles;
+    this.done = [];
+    this.undone = [];
+  }
+
+  push(entry) {
+    this.clearUndone();
+    this.done.push(entry);
+    let held = this.done.reduce((sum, e) => sum + tilesOnlyIn(e, 'before').length, 0);
+    // Always allow undoing the latest change, however big.
+    while (this.done.length > 1 && held > this.maxTiles) {
+      const tiles = tilesOnlyIn(this.done.shift(), 'before');
+      held -= tiles.length;
+      tiles.forEach(this.release);
+    }
+  }
+
+  // undo and redo return the entry to apply, or undefined.
+  undo() {
+    const entry = this.done.pop();
+    if (entry) {
+      this.undone.push(entry);
+    }
+    return entry;
+  }
+
+  redo() {
+    const entry = this.undone.pop();
+    if (entry) {
+      this.done.push(entry);
+    }
+    return entry;
+  }
+
+  clearUndone() {
+    for (const entry of this.undone) {
+      tilesOnlyIn(entry, 'after').forEach(this.release);
+    }
+    this.undone = [];
+  }
+
+  clear() {
+    this.clearUndone();
+    for (const entry of this.done) {
+      tilesOnlyIn(entry, 'before').forEach(this.release);
+    }
+    this.done = [];
+  }
+
+  // forget replaces a tile that turned out to be empty with null.
+  forget(tile) {
+    for (const entry of [...this.done, ...this.undone]) {
+      for (const change of entry.kind === 'tiles' ? entry.changes : []) {
+        if (change.before === tile) {
+          change.before = null;
+        }
+        if (change.after === tile) {
+          change.after = null;
+        }
+      }
+    }
+  }
+}
+
+// tilesOnlyIn returns the tiles in one side of an entry that aren't in the
+// other.
+function tilesOnlyIn(entry, side) {
+  if (entry.kind === 'tiles') {
+    return entry.changes.map(change => change[side]).filter(Boolean);
+  }
+  const other = entry[side === 'before' ? 'after' : 'before'];
+  return entry[side].layers.filter(layer => !other.layers.includes(layer))
+      .flatMap(layer => Array.from(layer.tiles.values()));
+}

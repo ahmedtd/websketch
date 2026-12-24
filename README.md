@@ -1,0 +1,51 @@
+# Websketch
+
+A browser-based sketching app for pens and tablets. It needs a browser with
+WebGPU.
+
+    go run .
+
+Then open <http://localhost:8080>, or <http://localhost:8080/device-check> to
+see whether a device can run it. While editing, serve files straight from disk:
+
+    go run . --static-dir=webui/static
+
+Run the server's tests with `go test ./...`. The painting engine's tests need a
+browser: open <http://localhost:8080/tests>.
+
+To run them faster, split them between tabs with `/tests?shard=0/4`,
+`/tests?shard=1/4`, and so on.
+
+## Controls
+
+- **Draw:** pen, or the main mouse button. Fingers never draw. The eraser end of
+  a pen always erases.
+- **Move:** hold a pen barrel button, the middle or right mouse button, or the
+  space bar, and drag. The wheel and one finger also work.
+- **Zoom:** Ctrl and the wheel, pinch, `+` and `-`, or `0` for 100%.
+- **Tools:** `P` pencil, `E` eraser, `A` airbrush. `[` and `]` change the size.
+- **Undo and redo:** Ctrl+Z and Ctrl+Shift+Z.
+- **Files:** Ctrl+S saves, Ctrl+Shift+S saves as a new file, Ctrl+O opens.
+- **Layers:** double-click a layer's name to rename it.
+
+The sketch is also autosaved in the browser, in one tab at a time. The file
+format is described in `webui/static/sketch-file.js`.
+
+## Using it from a tablet
+
+Browsers only allow WebGPU on `localhost` or over HTTPS.
+
+**Android, over USB:** with USB debugging on, run `adb reverse tcp:8080 tcp:8080`,
+then open `http://localhost:8080` on the tablet.
+
+**Any tablet, over the network:** make a self-signed certificate for this
+computer's address, and accept the browser's warning on the tablet.
+
+    go run "$(go env GOROOT)/src/crypto/tls/generate_cert.go" --host=<address>
+    go run . --listen=0.0.0.0:8443 --tls-cert=cert.pem --tls-key=key.pem
+
+Then open `https://<address>:8443/device-check`.
+
+## Third-party code
+
+`webui/static/vendor` holds the unmodified React 18.3.1 UMD builds (MIT license).

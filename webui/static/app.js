@@ -1,0 +1,236 @@
+// The sketching page's user interface.
+
+import {TOOLS} from '/brushes.js';
+import {exportSize} from '/export-jpeg.js';
+import {Sketch} from '/sketch.js';
+
+const e = React.createElement;
+
+const SWATCHES = ['#212121', '#757575', '#ffffff', '#c62828', '#ef8e19', '#f4d03f', '#2e7d32', '#1565c0', '#6a3fa0'];
+
+// Clicking a control shouldn't leave the keyboard focused on it, so that the
+// space bar and shortcuts go on working for the sketch.
+const keepFocus = ev => ev.preventDefault();
+const dropFocus = ev => ev.currentTarget.blur();
+
+const Button = ({label, pressed, children, ...props}) =>
+  e('button', {type: 'button', 'aria-label': label, title: label, 'aria-pressed': pressed,
+               onMouseDown: keepFocus, ...props}, children);
+
+// Slider picks a number.  With log set, equal movements multiply it equally.
+const Slider = ({label, text, value, min, max, log, onChange}) => {
+  const to = log ? Math.log : n => n;
+  const from = log ? Math.exp : n => n;
+  return e('label', {className: 'slider'},
+           e('span', {}, label, e('output', {}, text)),
+           e('input', {type: 'range', min: to(min), max: to(max), step: 'any', value: to(value),
+                       'aria-valuetext': text,
+                       onChange: ev => onChange(from(Number(ev.target.value))), onPointerUp: dropFocus}));
+};
+
+const percent = n => (n < 0.1 ? (n * 100).toFixed(1) : Math.round(n * 100)) + '%';
+
+const ToolPanel = ({state, sketch}) => {
+  const tool = TOOLS[state.tool];
+  return e('section', {className: 'panel tools', 'aria-label': 'Tools'},
+           Object.entries(TOOLS).map(([id, {name, key}]) =>
+             e(Button, {key: id, label: `${name} (${key.toUpperCase()})`, pressed: state.tool === id,
+                        onClick: () => sketch.setTool(id)}, name)),
+           e(Slider, {label: 'Size', text: String(Math.round(state.size)), value: state.size,
+                      min: tool.minSize, max: tool.maxSize, log: true, onChange: size => sketch.setSize(size)}),
+           state.opacity === undefined ? null : e(React.Fragment, {},
+             e(Slider, {label: 'Opacity', text: percent(state.opacity), value: state.opacity, min: 0.05, max: 1,
+                        onChange: opacity => sketch.setOpacity(opacity)}),
+             e('div', {className: 'swatches', role: 'group', 'aria-label': 'Color'},
+               SWATCHES.map(color =>
+                 e(Button, {key: color, label: color, pressed: state.color === color, style: {background: color},
+                            onClick: () => sketch.setColor(color)}))),
+             e('input', {type: 'color', 'aria-label': 'Other color', title: 'Other color', value: state.color,
+                         onChange: ev => sketch.setColor(ev.target.value)})),
+           e('div', {className: 'pair'},
+             e(Button, {label: 'Undo (Ctrl+Z)', disabled: !state.canUndo, onClick: () => sketch.undo()}, 'Undo'),
+             e(Button, {label: 'Redo (Ctrl+Shift+Z)', disabled: !state.canRedo, onClick: () => sketch.redo()}, 'Redo')));
+};
+
+const LayerRow = ({layer, active, sketch}) => {
+  const [name, setName] = React.useState(null);  // The new name, while editing.
+  const finish = () => {
+    if (name !== null && name.trim() && name.trim() !== layer.name) {
+      sketch.updateLayer(layer.id, {name: name.trim()});
+    }
+    setName(null);
+  };
+  return e('li', {className: active ? 'active' : ''},
+           e('input', {type: 'checkbox', checked: layer.visible, 'aria-label': `Show ${layer.name}`, title: 'Show',
+                       onChange: ev => sketch.updateLayer(layer.id, {visible: ev.target.checked}),
+                       onPointerUp: dropFocus}),
+           name === null ?
+             e(Button, {label: `${layer.name} (double-click to rename)`, pressed: active,
+                        onClick: () => active || sketch.selectLayer(layer.id),
+                        onDoubleClick: () => setName(layer.name)}, layer.name) :
+             e('input', {type: 'text', value: name, autoFocus: true, 'aria-label': 'Layer name', maxLength: 100,
+                         onFocus: ev => ev.target.select(),
+                         onChange: ev => setName(ev.target.value),
+                         onBlur: finish,
+                         onKeyDown: ev => {
+                           if (ev.key === 'Enter') {
+                             finish();
+                           } else if (ev.key === 'Escape') {
+                             setName(null);
+                           }
+                         }}));
+};
+
+const LayerPanel = ({state, sketch}) => {
+  const index = state.layers.findIndex(layer => layer.id === state.activeLayer);
+  const active = state.layers[index];
+  return e('section', {className: 'panel layers', 'aria-label': 'Layers'},
+           e('ul', {}, state.layers.slice().reverse().map(layer =>
+             e(LayerRow, {key: layer.id, layer, active: layer === active, sketch}))),
+           e(Slider, {label: 'Layer opacity', text: percent(active.opacity), value: active.opacity, min: 0, max: 1,
+                      onChange: opacity => sketch.updateLayer(active.id, {opacity})}),
+           e('div', {className: 'pair'},
+             e(Button, {label: 'Add a layer', onClick: () => sketch.addLayer()}, 'Add'),
+             e(Button, {label: 'Delete the layer', disabled: state.layers.length === 1,
+                        onClick: () => sketch.deleteLayer()}, 'Delete')),
+           e('div', {className: 'pair'},
+             e(Button, {label: 'Move the layer up', disabled: index === state.layers.length - 1,
+                        onClick: () => sketch.moveLayer(1)}, 'Up'),
+             e(Button, {label: 'Move the layer down', disabled: index === 0,
+                        onClick: () => sketch.moveLayer(-1)}, 'Down')));
+};
+
+const AUTOSAVE_TEXT = {off: 'Autosave off', pending: 'Autosaving…', saved: 'Autosaved', failed: 'Autosave failed'};
+
+const FileBar = ({state, sketch}) =>
+  e('section', {className: 'panel files', 'aria-label': 'File'},
+    e(Button, {label: 'New sketch', onClick: () => sketch.newSketch()}, 'New'),
+    e(Button, {label: 'Open a sketch (Ctrl+O)', onClick: () => sketch.open()}, 'Open'),
+    e(Button, {label: 'Save (Ctrl+S)', onClick: () => sketch.save()}, 'Save'),
+    e(Button, {label: 'Save as a new file (Ctrl+Shift+S)', onClick: () => sketch.save(true)}, 'Save as'),
+    e(Button, {label: 'Export part of the sketch as a JPEG', pressed: Boolean(state.exporting),
+               onClick: () => state.exporting ? sketch.cancelExport() : sketch.startExport()}, 'Export'),
+    e('span', {className: 'status'},
+      (state.fileName ? state.fileName + (state.unsaved ? ' (edited)' : '') + ' · ' : '') + AUTOSAVE_TEXT[state.autosave]));
+
+const ZoomBar = ({state, sketch}) =>
+  e('section', {className: 'panel zoom', 'aria-label': 'Zoom'},
+    e(Button, {label: 'Zoom out (−)', onClick: () => sketch.zoomOut()}, '−'),
+    e(Button, {label: 'Zoom to 100% (0)', onClick: () => sketch.zoomTo(1)}, percent(state.scale)),
+    e(Button, {label: 'Zoom in (+)', onClick: () => sketch.zoomIn()}, '+'));
+
+const ExportPanel = ({state, sketch}) => {
+  const [scale, setScale] = React.useState(1);
+  const [quality, setQuality] = React.useState(0.92);
+  const {rect} = state.exporting;
+  const size = rect && exportSize(rect, scale);
+  return e('section', {className: 'panel export', 'aria-label': 'Export'},
+           e('p', {}, !rect ? 'Drag across the area to export.' :
+             size.error || `${size.width} × ${size.height} pixels`),
+           e('label', {}, 'Scale ',
+             e('select', {value: scale, onChange: ev => setScale(Number(ev.target.value))},
+               [0.25, 0.5, 1, 2, 4].map(n => e('option', {key: n, value: n}, percent(n))))),
+           e(Slider, {label: 'Quality', text: percent(quality), value: quality, min: 0.3, max: 1, onChange: setQuality}),
+           e('div', {className: 'pair'},
+             e(Button, {label: 'Cancel (Esc)', onClick: () => sketch.cancelExport()}, 'Cancel'),
+             e(Button, {label: 'Export JPEG', disabled: !rect || Boolean(size.error),
+                        onClick: () => sketch.export(scale, quality)}, 'Export JPEG')));
+};
+
+// shortcut runs the action for a key press, and returns whether there was one.
+function shortcut(ev, sketch) {
+  const key = ev.key.toLowerCase();
+  if (ev.ctrlKey || ev.metaKey) {
+    switch (key) {
+    case 'z': ev.shiftKey ? sketch.redo() : sketch.undo(); return true;
+    case 'y': sketch.redo(); return true;
+    case 's': sketch.save(ev.shiftKey); return true;
+    case 'o': sketch.open(); return true;
+    }
+    return false;
+  }
+  if (ev.altKey) {
+    return false;
+  }
+  const tool = Object.keys(TOOLS).find(id => TOOLS[id].key === key);
+  if (tool) {
+    sketch.setTool(tool);
+    return true;
+  }
+  const {size} = sketch.toolSettings[sketch.tool];
+  switch (key) {
+  case '[': sketch.setSize(size / 1.2); return true;
+  case ']': sketch.setSize(size * 1.2); return true;
+  case '+': case '=': sketch.zoomIn(); return true;
+  case '-': sketch.zoomOut(); return true;
+  case '0': sketch.zoomTo(1); return true;
+  case 'escape':
+    if (sketch.exporting) {
+      sketch.cancelExport();
+      return true;
+    }
+  }
+  return false;
+}
+
+const App = () => {
+  const canvasRef = React.useRef(null);
+  const cursorRef = React.useRef(null);
+  const selectionRef = React.useRef(null);
+  const [sketch, setSketch] = React.useState(null);
+  const [state, setState] = React.useState(null);
+  const [error, setError] = React.useState('');
+
+  React.useEffect(() => {
+    let running = null;
+    let unmounted = false;
+    Sketch.start(canvasRef.current, cursorRef.current, selectionRef.current, setState).then(started => {
+      if (unmounted) {
+        started.stop();
+        return;
+      }
+      running = started;
+      setSketch(started);
+    }, err => setError(err.message));
+    return () => {
+      unmounted = true;
+      if (running) {
+        running.stop();
+      }
+    };
+  }, []);
+
+  React.useEffect(() => {
+    if (!sketch) {
+      return undefined;
+    }
+    const onKeyDown = ev => {
+      const typing = ev.target.matches && ev.target.matches('input[type=text], select');
+      if (!typing && shortcut(ev, sketch)) {
+        ev.preventDefault();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [sketch]);
+
+  const fatal = error || (state && state.fatal);
+  const ready = sketch && state && !fatal;
+  const props = {state, sketch};
+  return e(React.Fragment, {},
+           e('canvas', {ref: canvasRef, className: 'sketch-canvas'}),
+           e('div', {ref: selectionRef, className: 'selection', hidden: true}),
+           e('div', {ref: cursorRef, className: 'brush-cursor', hidden: true}),
+           ready ? e('div', {inert: state.busy ? '' : undefined},
+                     e(FileBar, props), e(ToolPanel, props), e(LayerPanel, props), e(ZoomBar, props),
+                     state.exporting ? e(ExportPanel, props) : null) : null,
+           e('div', {className: 'messages', role: 'status'},
+             state && state.busy ? e('p', {}, state.busy) : null,
+             ready && state.message ? e('p', {}, state.message, ' ',
+               e(Button, {label: 'Dismiss', onClick: () => sketch.say('')}, 'OK')) : null),
+           fatal ? e('div', {className: 'notice'},
+                     e('p', {role: 'alert'}, 'Websketch can’t run here. ' + fatal),
+                     e('a', {href: '/device-check'}, 'Check this device')) : null);
+};
+
+ReactDOM.createRoot(document.getElementById('root')).render(e(App));
