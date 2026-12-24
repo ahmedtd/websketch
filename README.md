@@ -39,10 +39,15 @@ deploy can mix old and new files.
 - **Layers:** double-click a layer's name to rename it.
 - **Guides:** pick one at the bottom of the window. `S` turns snapping on and off:
   strokes then follow the shape, or whichever perspective line is closest to the
-  way the pen has gone. `G` turns on and off dragging the guide's points; turn
-  it off to start a stroke right on top of one. The arrow on one- and two-point
-  perspectives sets which way is up. Guides are saved
-  with the sketch, but never appear in exports.
+  way the pen has gone. `G` turns on and off dragging the guide's points; turn it
+  off to start a stroke right on top of one. The arrow on one- and two-point
+  perspectives sets which way is up. Guides are saved with the sketch, but never
+  appear in exports.
+- **Curves:** with `Adjust` on, double-tap a point to switch it between smooth and
+  a sharp corner, or the curve to add a point there. Double-tap an end and drag to
+  extend the curve. Tap a point to select it and show its control points, and
+  Delete removes it.
+- **Undo and guides:** changes to a guide's position or shape can be undone too.
 
 The sketch is also autosaved in the browser, in one tab at a time. The file
 format is described in `webui/static/sketch-file.js`.

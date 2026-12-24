@@ -9,6 +9,8 @@
 //   {kind: 'properties', layer, before, after}
 //     where before and after have the same few of a layer's name, visible and
 //     opacity
+//   {kind: 'other', before, after, restore}
+//     for changes outside the engine, where restore(before) undoes them
 //
 // Entries own the tiles that only they can bring back.
 
@@ -87,7 +89,7 @@ function tilesOnlyIn(entry, side) {
   if (entry.kind === 'tiles') {
     return entry.changes.map(change => change[side]).filter(Boolean);
   }
-  if (entry.kind === 'properties') {
+  if (entry.kind === 'properties' || entry.kind === 'other') {
     return [];
   }
   const other = entry[side === 'before' ? 'after' : 'before'];

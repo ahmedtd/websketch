@@ -29,7 +29,8 @@
 // from the end of the header.  Once decompressed, that is 256 rows of 256
 // pixels.  Places with no tile are empty.
 //
-// The guides are described in guides.js.  Older files don't have them.
+// The guides are described in guides.js, and the points of curves in
+// bezier-path.js.  Older files don't have them.
 
 import {gunzip, gzip} from './compress.js';
 import {newLayer} from './engine.js';

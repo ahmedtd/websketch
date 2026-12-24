@@ -364,6 +364,10 @@ export class Engine {
     if (!entry) {
       return false;
     }
+    if (entry.kind === 'other') {
+      entry.restore(entry[side]);
+      return true;
+    }
     if (entry.kind === 'properties') {
       Object.assign(entry.layer, entry[side]);
       return true;

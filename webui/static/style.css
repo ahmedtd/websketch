@@ -24,6 +24,8 @@ button { font: inherit; min-height: 44px; padding: 0 16px; }
 .guide-arrow-halo { stroke: #fff; stroke-width: 7; }
 .guide-arrow { stroke: #c2571a; stroke-width: 3; }
 .guide-handle { fill: #0a7ea4; stroke: #fff; stroke-width: 2; }
+.guide-handle.selected { fill: #c2571a; }
+.guide-handle.control { fill: #fff; stroke: #c2571a; }
 [hidden] { display: none !important; }
 
 .panel { position: fixed; display: flex; gap: 6px; padding: 8px; border-radius: 10px; background: Canvas; color: CanvasText;
@@ -55,7 +57,9 @@ button { font: inherit; min-height: 44px; padding: 0 16px; }
 .layers li button, .layers li input[type=text] { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
                                                 white-space: nowrap; text-align: left; font: inherit; min-height: 40px; }
 /* Beside the tools and zoom panels. */
-.guides { left: 176px; bottom: 12px; max-width: calc(100% - 384px); flex-wrap: wrap; }
+.guides { left: 176px; bottom: 12px; max-width: calc(100% - 384px); flex-direction: column; }
+.guides .pair { flex-wrap: wrap; }
+.guides .pair button { flex: none; }
 .guides select { font: inherit; min-height: 40px; min-width: 0; max-width: 100%; }
 .zoom { right: 12px; bottom: 12px; font-variant-numeric: tabular-nums; }
 .zoom button:nth-child(2) { min-width: 5em; }

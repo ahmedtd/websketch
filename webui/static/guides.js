@@ -3,6 +3,8 @@
 // This is only geometry, in world coordinates.  See guide-overlay.js for how
 // guides look.
 
+import {insertNode, moveControl, newNode, pathShape, setCusp, validNodes} from './bezier-path.js';
+
 // Every kind of guide.
 //   points  where to put its control points at first, as fractions of the view
 //   snap    whether strokes follow it at first
@@ -17,8 +19,8 @@ export const GUIDE_KINDS = {
   line: {name: 'Line', points: [[0.35, 0.5], [0.65, 0.5]], snap: true},
   // The center, and a point on the circle.
   circle: {name: 'Circle', points: [[0.5, 0.5], [0.6, 0.5]], snap: true},
-  // The ends are the first and last points.
-  bezier: {name: 'Bézier curve', points: [[0.35, 0.6], [0.4, 0.3], [0.6, 0.3], [0.65, 0.6]], snap: true},
+  // A path through any number of points, which are nodes from bezier-path.js.
+  bezier: {name: 'Bézier curve', points: [[0.35, 0.6], [0.5, 0.35], [0.65, 0.6]], snap: true},
 };
 
 // An up direction this close to the top of the canvas becomes exactly that.
@@ -26,9 +28,6 @@ const UPRIGHT_WITHIN = 6 * Math.PI / 180;
 
 // How far a stroke may stray from a curved guide, in world pixels.
 const FLATNESS = 0.05;
-
-// How finely to search a Bézier curve for the point nearest the pen.
-const BEZIER_STEPS = 256;
 
 const TAU = 2 * Math.PI;
 const mix = (a, b, t) => a + (b - a) * t;
@@ -42,6 +41,7 @@ export class Guides {
     // {points: [{x, y}], snap, up}, by kind.  up is the angle of a perspective's
     // up direction, in radians clockwise from the top of the canvas.
     this.settings = {};
+    this.selected = -1;   // The index of the path's selected node, or -1.
   }
 
   get current() {
@@ -52,16 +52,27 @@ export class Guides {
   // before goes in the middle of area, which is {x, y, width, height}.
   use(kind, area) {
     this.active = kind;
+    this.selected = -1;
     if (kind && !this.settings[kind]) {
       this.settings[kind] = {points: [], snap: GUIDE_KINDS[kind].snap, up: 0};
       this.center(area);
     }
   }
 
-  // center puts the current guide back to how it starts.
+  // center puts the current guide back to how it starts, except that a path keeps
+  // its shape and only moves.
   center({x, y, width, height}) {
+    const {points} = this.current;
+    if (this.active === 'bezier' && points.length > 0) {
+      const middle = axis => (Math.min(...points.map(p => p[axis])) + Math.max(...points.map(p => p[axis]))) / 2;
+      const dx = x + width / 2 - middle('x');
+      const dy = y + height / 2 - middle('y');
+      this.current.points = points.map(p => ({...p, x: p.x + dx, y: p.y + dy}));
+      return;
+    }
+    const make = this.active === 'bezier' ? newNode : (px, py) => ({x: px, y: py});
     this.current.points = GUIDE_KINDS[this.active].points.map(
-        ([fx, fy]) => ({x: x + fx * width, y: y + fy * height}));
+        ([fx, fy]) => make(x + fx * width, y + fy * height));
     this.current.up = 0;
   }
 
@@ -92,15 +103,90 @@ export class Guides {
     const {points} = this.current;
     const dx = x - points[index].x;
     const dy = y - points[index].y;
-    let moving = [index];
-    if (this.active === 'circle' && index === 0) {
-      moving = [0, 1];
-    } else if (this.active === 'bezier' && index === 0) {
-      moving = [0, 1];
-    } else if (this.active === 'bezier' && index === 3) {
-      moving = [3, 2];
+    // A circle's center takes the whole circle along.
+    const all = this.active === 'circle' && index === 0;
+    this.current.points = points.map((p, i) => all || i === index ? {...p, x: p.x + dx, y: p.y + dy} : p);
+  }
+
+  // The rest of the editing is only for paths.
+
+  // onPath returns where the path is within reach of a position, as a number to
+  // pass to insertNode, or null.
+  onPath(x, y, reach) {
+    const {points} = this.current;
+    if (this.active !== 'bezier' || points.length < 2) {
+      return null;
     }
-    this.current.points = points.map((p, i) => moving.includes(i) ? {x: p.x + dx, y: p.y + dy} : p);
+    const shape = pathShape(points);
+    const t = shape.nearest({x, y}, null);
+    const on = shape.at(t);
+    return Math.hypot(on.x - x, on.y - y) <= reach ? t : null;
+  }
+
+  // insertNode adds a node on the path and selects it.
+  insertNode(t) {
+    const {points} = this.current;
+    this.current.points = insertNode(points, t);
+    this.selected = Math.min(points.length - 2, Math.floor(t)) + 1;
+  }
+
+  isEnd(index) {
+    return index === 0 || index === this.current.points.length - 1;
+  }
+
+  // extend adds a node beyond one of the path's ends, starting in the same place,
+  // and selects it.
+  extend(index) {
+    const {points} = this.current;
+    const node = newNode(points[index].x, points[index].y);
+    if (index === points.length - 1) {
+      this.current.points = [...points, node];
+      this.selected = points.length;
+    } else {
+      this.current.points = [node, ...points];
+      this.selected = 0;
+    }
+  }
+
+  moveControl(index, side, x, y) {
+    this.current.points = moveControl(this.current.points, index, side, x, y);
+  }
+
+  // canRemove returns whether there is a selected node that the path can do without.
+  canRemove() {
+    return this.active === 'bezier' && this.selected >= 0 && this.current.points.length > 2;
+  }
+
+  removeNode() {
+    this.current.points = this.current.points.filter((_, i) => i !== this.selected);
+    this.selected = Math.min(this.selected, this.current.points.length - 1);
+  }
+
+  // toggleCorner switches a node between smooth and a corner.  It means nothing
+  // for the ends.
+  toggleCorner(index) {
+    const {points} = this.current;
+    this.current.points = setCusp(points, index, !points[index].cusp);
+  }
+
+  // startOver goes back to a simple path in the middle of area.
+  startOver(area) {
+    this.current.points = [];
+    this.selected = -1;
+    this.center(area);
+  }
+
+  // shape returns the current guide's position, for undoing changes to it.
+  shape() {
+    const {points, up} = this.current;
+    return structuredClone({kind: this.active, points, up});
+  }
+
+  // restore puts back what shape returned, and shows that guide.
+  restore({kind, points, up}) {
+    this.active = kind;
+    Object.assign(this.settings[kind], structuredClone({points, up}));
+    this.selected = Math.min(this.selected, points.length - 1);
   }
 
   // follow returns something to pass a new stroke's samples through, or null if
@@ -109,7 +195,7 @@ export class Guides {
   // replaces the whole stroke so far.  Perspectives wait for the pen to travel
   // decideAfter before choosing a line.
   follow(decideAfter) {
-    if (!this.current || !this.current.snap) {
+    if (!this.current || !this.current.snap || (this.active === 'bezier' && this.current.points.length < 2)) {
       return null;
     }
     return isPerspective(this.active) ?
@@ -122,16 +208,25 @@ export class Guides {
   }
 
   // load replaces everything with what toJSON returned, or with nothing.  Some
-  // sketches were saved before guides had an up direction.
+  // sketches were saved before guides had an up direction, or when a curve was
+  // just the four points of a single one.
   load(saved) {
     const {active, settings} = structuredClone(saved ? {active: saved.active, settings: saved.settings} :
         {active: null, settings: {}});
     this.active = active;
     this.settings = {};
+    this.selected = -1;
     for (const [kind, {points, snap, up = 0}] of Object.entries(settings)) {
-      this.settings[kind] = {points, snap, up};
+      this.settings[kind] = {points: kind === 'bezier' && isSingleCurve(points) ? nodesOf(points) : points, snap, up};
     }
   }
+}
+
+const isSingleCurve = points => points.length === 4 && points[0].cusp === undefined;
+
+function nodesOf([a, b, c, d]) {
+  return [{...newNode(a.x, a.y), out: {x: b.x - a.x, y: b.y - a.y}},
+          {...newNode(d.x, d.y), in: {x: c.x - d.x, y: c.y - d.y}}];
 }
 
 // validGuides returns whether saved is something that toJSON could return.
@@ -144,8 +239,9 @@ export function validGuides(saved) {
   return (active === null || (typeof active === 'string' && has(active) && Object.hasOwn(settings, active))) &&
       Object.entries(settings).every(([kind, guide]) =>
         has(kind) && guide && typeof guide.snap === 'boolean' && (guide.up === undefined || Number.isFinite(guide.up)) &&
-        Array.isArray(guide.points) && guide.points.length === GUIDE_KINDS[kind].points.length &&
-        guide.points.every(p => p && Number.isFinite(p.x) && Number.isFinite(p.y)));
+        Array.isArray(guide.points) && guide.points.every(p => p && Number.isFinite(p.x) && Number.isFinite(p.y)) &&
+        (kind === 'bezier' ? isSingleCurve(guide.points) || validNodes(guide.points) :
+          guide.points.length === GUIDE_KINDS[kind].points.length));
 }
 
 // linesFrom returns the perspective's lines through a point.  Each has a
@@ -243,9 +339,19 @@ class ShapeFollower {
     const t = shape.nearest({x, y}, last && last.t);
     // Go along the shape, not straight across to the new position.
     const count = last ? Math.min(4096, Math.max(1, Math.ceil(Math.abs(t - last.t) / shape.step))) : 1;
-    const samples = [];
+    const parts = [];
     for (let i = 1; i <= count; i++) {
-      const part = i / count;
+      parts.push(i / count);
+    }
+    for (const stop of last && t !== last.t && shape.stops || []) {
+      const part = (stop - last.t) / (t - last.t);
+      if (part > 0 && part < 1) {
+        parts.push(part);
+      }
+    }
+    parts.sort((a, b) => a - b);
+    const samples = [];
+    for (const part of parts) {
       this.at = shape.at(last ? mix(last.t, t, part) : t);
       samples.push([this.at.x, this.at.y, ...rest.map((n, j) => last ? mix(last.rest[j], n, part) : n)]);
     }
@@ -260,10 +366,11 @@ class ShapeFollower {
 
 // shapeOf returns a shape, whose points are at(t) for a range of numbers t.
 //   nearest(p, from)  gives t for the point nearest p.  If from isn't null, it
-//                     is instead the one reached by sliding towards p from there,
-//                     so that a stroke doesn't jump between parts of a shape
+//                     only looks at parts of the shape that a stroke could have
+//                     reached from there
 //   step              is how far apart values of t can be, if straight lines
 //                     between them are to look like the shape
+//   stops             if set, has more values of t to go through exactly
 export function shapeOf(kind, points) {
   switch (kind) {
   case 'line': {
@@ -292,53 +399,8 @@ export function shapeOf(kind, points) {
     };
   }
   case 'bezier':
-    return bezier(points);
+    return pathShape(points);
   default:
     throw new Error('unknown shape ' + kind);
   }
-}
-
-function bezier([a, b, c, d]) {
-  const at = t => {
-    const s = 1 - t;
-    const [ka, kb, kc, kd] = [s * s * s, 3 * s * s * t, 3 * s * t * t, t * t * t];
-    return {x: ka * a.x + kb * b.x + kc * c.x + kd * d.x, y: ka * a.y + kb * b.y + kc * c.y + kd * d.y};
-  };
-  const nearest = (p, from) => {
-    const distance = t => {
-      const q = at(t);
-      return Math.hypot(q.x - p.x, q.y - p.y);
-    };
-    const rough = i => distance(i / BEZIER_STEPS);
-    let best = 0;
-    if (from === null) {
-      for (let i = 1; i <= BEZIER_STEPS; i++) {
-        if (rough(i) < rough(best)) {
-          best = i;
-        }
-      }
-    } else {
-      best = Math.round(from * BEZIER_STEPS);
-      const direction = best < BEZIER_STEPS && rough(best + 1) < rough(best) ? 1 : -1;
-      while (best + direction >= 0 && best + direction <= BEZIER_STEPS && rough(best + direction) < rough(best)) {
-        best += direction;
-      }
-    }
-    // Then narrow it down.
-    let low = Math.max(0, (best - 1) / BEZIER_STEPS);
-    let high = Math.min(1, (best + 1) / BEZIER_STEPS);
-    for (let i = 0; i < 40; i++) {
-      const third = (high - low) / 3;
-      if (distance(low + third) < distance(high - third)) {
-        high -= third;
-      } else {
-        low += third;
-      }
-    }
-    return (low + high) / 2;
-  };
-  // The largest second derivative gives how sharply it can bend.
-  const bend = 6 * Math.max(Math.hypot(a.x - 2 * b.x + c.x, a.y - 2 * b.y + c.y),
-                            Math.hypot(b.x - 2 * c.x + d.x, b.y - 2 * c.y + d.y));
-  return {at, nearest, step: Math.min(1 / 16, Math.sqrt(8 * FLATNESS / bend))};
 }

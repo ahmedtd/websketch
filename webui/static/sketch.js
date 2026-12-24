@@ -19,6 +19,15 @@ const ZOOM_STEP = Math.SQRT2;
 // The smallest area worth exporting, in screen pixels.
 const MIN_EXPORT_DRAG = 4;
 
+// How close to a path counts as pressing on it, in CSS pixels.
+const ON_PATH = 10;
+
+// A tap is a press that moves less than this, in CSS pixels.  Two make a double
+// tap if they are this close in time and place.
+const TAP_MOVE = 5;
+const DOUBLE_TAP_MS = 400;
+const DOUBLE_TAP_MOVE = 16;
+
 // How far the pen moves before a stroke picks a perspective line, in CSS pixels.
 const PICK_LINE_AFTER = 8;
 
@@ -52,7 +61,11 @@ export class Sketch {
     this.guides = new Guides();
     this.adjustGuide = true;   // Whether the guide's points can be moved.
     this.follower = null;      // What keeps the current stroke on the guide.
-    this.dragged = null;       // {index, dx, dy} of the one of grabPoints being moved.
+    // {target, dx, dy, before, extending}, while moving one of grabPoints.
+    this.dragged = null;
+    this.held = null;          // The samples of a stroke that might be a tap on the path.
+    this.press = null;         // {x, y, moved} of the press on the guide, in canvas pixels.
+    this.lastTap = null;       // {x, y, time, node}, where node is an index or null.
 
     this.tool = 'pencil';
     this.color = '#212121';
@@ -158,6 +171,7 @@ export class Sketch {
       guide: this.guides.active,
       snap: Boolean(this.guides.current && this.guides.current.snap),
       adjustGuide: this.adjustGuide,
+      canRemovePoint: this.guides.canRemove(),
     };
   }
 
@@ -254,14 +268,46 @@ export class Sketch {
     return {x: (x - this.view.x) * scale, y: (y - this.view.y) * scale};
   }
 
-  // guidePointAt returns the index of the one of grabPoints at a position in
-  // canvas pixels, or -1.
+  // guidePointAt returns the one of grabPoints at a position in canvas pixels, or
+  // undefined.
   guidePointAt(x, y) {
     if (!this.guides.current || !this.adjustGuide || this.exporting || this.busy) {
-      return -1;
+      return undefined;
     }
     const scale = this.cssScale();
-    return handleAt(grabPoints(this.guides, this.view.scale * scale).map(p => this.toScreen(p)), x * scale, y * scale);
+    const parts = grabPoints(this.guides, this.view.scale * scale);
+    return parts[handleAt(parts.map(p => this.toScreen(p)), x * scale, y * scale)];
+  }
+
+  // onPath returns where the adjustable path is, near a position in canvas pixels,
+  // or null.  See Guides.onPath.
+  onPath(x, y) {
+    if (!this.guides.current || !this.adjustGuide || this.exporting || this.busy) {
+      return null;
+    }
+    const world = this.view.toWorld(x, y);
+    return this.guides.onPath(world.x, world.y, ON_PATH / this.cssScale() / this.view.scale);
+  }
+
+  // Taps on the guide.  startPress returns the tap that this press follows, if it
+  // makes a double tap.
+  startPress(x, y) {
+    const last = this.lastTap;
+    this.lastTap = null;
+    this.press = {x, y, moved: false};
+    return last && performance.now() - last.time < DOUBLE_TAP_MS &&
+        Math.hypot(x - last.x, y - last.y) * this.cssScale() < DOUBLE_TAP_MOVE ? last : null;
+  }
+
+  // movePress returns whether the press has moved too far to be a tap.
+  movePress(x, y) {
+    const {press} = this;
+    press.moved = press.moved || Math.hypot(x - press.x, y - press.y) * this.cssScale() >= TAP_MOVE;
+    return press.moved;
+  }
+
+  endTap(node) {
+    this.lastTap = {x: this.press.x, y: this.press.y, time: performance.now(), node};
   }
 
   // Input.
@@ -269,42 +315,100 @@ export class Sketch {
   inputActions() {
     const {engine, view} = this;
     let dragStart = null;  // Where dragging out an area to export began.
+    const drawSample = (x, y, pressure, tiltX, tiltY) => {
+      const world = view.toWorld(x, y);
+      const samples = this.follower ? this.follower.add(world.x, world.y, pressure, tiltX, tiltY) :
+          [[world.x, world.y, pressure, tiltX, tiltY]];
+      if (this.follower && this.follower.restart) {
+        engine.beginStroke(engine.stroke.brush);
+      }
+      samples.forEach(sample => engine.extendStroke(...sample));
+    };
     return {
       hover: (x, y) => {
         this.pointer = x === undefined ? null : {x, y};
         this.placeCursor();
         this.placeGuide();
-        return x !== undefined && !engine.stroke && this.guidePointAt(x, y) >= 0;
+        return x !== undefined && !engine.stroke && this.guidePointAt(x, y) !== undefined;
       },
       grab: (x, y) => {
-        const index = this.guidePointAt(x, y);
-        if (index < 0) {
+        const {guides} = this;
+        const world = view.toWorld(x, y);
+        const last = this.lastTap;
+        let target = this.guidePointAt(x, y);
+        if (!target && !(last && last.node === null)) {
           return false;
         }
+        const double = this.startPress(x, y);
+        const before = guides.shape();
+        let extending = false;
+        let node = target && target.part === 'point' && guides.active === 'bezier' ? target.index : null;
+        if (double && double.node !== null) {
+          // The first tap showed control points, which may now be in the way.
+          node = double.node;
+          if (guides.isEnd(node)) {
+            guides.extend(node);
+            node = guides.selected;
+            extending = true;
+          } else {
+            guides.toggleCorner(node);
+          }
+        } else if (!target) {
+          const t = double && this.onPath(x, y);
+          if (t === null) {
+            return false;
+          }
+          guides.insertNode(t);
+          node = guides.selected;
+        }
+        if (node !== null) {
+          guides.selected = node;
+          target = {part: 'point', index: node, x: guides.current.points[node].x, y: guides.current.points[node].y};
+        }
+        this.press.double = Boolean(double);
         // Keep the point the same distance from the pen, so it doesn't jump.
-        const point = grabPoints(this.guides, view.scale * this.cssScale())[index];
-        const world = view.toWorld(x, y);
-        this.dragged = {index, dx: point.x - world.x, dy: point.y - world.y};
+        this.dragged = {target, before, extending, dx: target.x - world.x, dy: target.y - world.y};
+        this.placeGuide();
         return true;
       },
       dragTo: (x, y) => {
         if (!this.guides.current) {
           return;
         }
-        const {index, dx, dy} = this.dragged;
+        if (!this.movePress(x, y)) {
+          return;  // Don't let a tap nudge the point.
+        }
+        const {target: {part, index, side}, dx, dy} = this.dragged;
         const world = view.toWorld(x, y);
-        if (index < this.guides.current.points.length) {
-          this.guides.movePoint(index, world.x + dx, world.y + dy);
+        const at = [world.x + dx, world.y + dy];
+        if (part === 'point') {
+          this.guides.movePoint(index, ...at);
+        } else if (part === 'control') {
+          this.guides.moveControl(index, side, ...at);
         } else {
-          this.guides.pointUpAt(world.x + dx, world.y + dy);
+          this.guides.pointUpAt(...at);
         }
         this.placeGuide();
       },
       drop: () => {
+        const {before, target, extending} = this.dragged;
+        const {moved, double} = this.press;
         this.dragged = null;
-        this.changed();
+        if (extending && !moved) {
+          this.guides.restore(before);  // Nothing was dragged out.
+        }
+        if (!moved && !double && target.part === 'point' && this.guides.active === 'bezier') {
+          this.endTap(target.index);
+        }
+        if (this.recordGuide(before)) {
+          this.changed();
+        } else {
+          this.redraw();
+          this.emit();  // The selection may have changed.
+        }
       },
       beginStroke: eraser => {
+        this.held = null;
         if (this.exporting) {
           dragStart = {};
           return;
@@ -334,12 +438,22 @@ export class Sketch {
           }};
           this.redraw();
         } else if (engine.stroke) {
-          const samples = this.follower ? this.follower.add(world.x, world.y, pressure, tiltX, tiltY) :
-              [[world.x, world.y, pressure, tiltX, tiltY]];
-          if (this.follower && this.follower.restart) {
-            engine.beginStroke(engine.stroke.brush);
+          // Tapping the path leaves no mark, since it may become a double tap.
+          if (engine.stroke.path.last === null && !this.held && !(this.follower && this.follower.at) &&
+              this.onPath(x, y) !== null) {
+            this.held = [];
+            this.startPress(x, y);
           }
-          samples.forEach(sample => engine.extendStroke(...sample));
+          if (this.held) {
+            this.held.push([x, y, pressure, tiltX, tiltY]);
+            if (this.movePress(x, y)) {
+              const held = this.held;
+              this.held = null;
+              held.forEach(sample => drawSample(...sample));
+            }
+          } else {
+            drawSample(x, y, pressure, tiltX, tiltY);
+          }
           this.redraw();
         }
       },
@@ -352,6 +466,12 @@ export class Sketch {
           }
           this.redraw();
           this.emit();
+        } else if (this.held) {
+          this.held = null;
+          this.follower = null;
+          engine.cancelStroke();
+          this.endTap(null);
+          this.redraw();
         } else if (engine.stroke) {
           if (this.follower) {
             this.follower.finish().forEach(sample => engine.extendStroke(...sample));
@@ -365,6 +485,7 @@ export class Sketch {
       },
       cancelStroke: () => {
         dragStart = null;
+        this.held = null;
         this.follower = null;
         engine.cancelStroke();
         this.redraw();
@@ -435,8 +556,43 @@ export class Sketch {
     });
   }
 
+  // editGuide makes an undoable change to where the current guide is.
+  editGuide(fn) {
+    this.edit(() => {
+      const before = this.guides.shape();
+      fn(this.guides);
+      return this.recordGuide(before);
+    });
+  }
+
+  // recordGuide makes changes to the guide since before undoable, and returns
+  // whether there were any.
+  recordGuide(before) {
+    if (!this.guides.current) {
+      return false;
+    }
+    const after = this.guides.shape();
+    if (JSON.stringify(after) === JSON.stringify(before)) {
+      return false;
+    }
+    this.engine.history.push({kind: 'other', before, after, restore: shape => this.guides.restore(shape)});
+    return true;
+  }
+
   centerGuide() {
-    this.edit(() => this.guides.center(this.visibleArea()));
+    this.editGuide(guides => guides.center(this.visibleArea()));
+  }
+
+  // These are only for paths.
+
+  removePoint() {
+    if (this.guides.canRemove()) {
+      this.editGuide(guides => guides.removeNode());
+    }
+  }
+
+  startPathOver() {
+    this.editGuide(guides => guides.startOver(this.visibleArea()));
   }
 
   toggleSnap() {
@@ -461,6 +617,7 @@ export class Sketch {
     if (this.busy || this.engine.stroke || this.dragged) {
       return;
     }
+    this.lastTap = null;  // The guide may be about to change.
     if (fn() !== false) {
       this.changed();
     }

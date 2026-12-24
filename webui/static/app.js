@@ -125,19 +125,24 @@ const ZoomBar = ({state, sketch}) =>
 
 const GuidePanel = ({state, sketch}) => {
   return e('section', {className: 'panel guides', 'aria-label': 'Guide'},
-           e('select', {'aria-label': 'Guide', title: 'Guide', value: state.guide || '',
-                        onChange: ev => {
-                          sketch.setGuide(ev.target.value || null);
-                          ev.target.blur();
-                        }},
-             e('option', {value: ''}, 'No guide'),
-             Object.entries(GUIDE_KINDS).map(([id, {name}]) => e('option', {key: id, value: id}, name))),
-           !state.guide ? null : e(React.Fragment, {},
-             e(Button, {label: 'Keep strokes on the guide (S)', pressed: state.snap,
-                        onClick: () => sketch.toggleSnap()}, 'Snap'),
-             e(Button, {label: 'Move the guide by dragging its points (G)', pressed: state.adjustGuide,
-                        onClick: () => sketch.toggleAdjustGuide()}, 'Adjust'),
-             e(Button, {label: 'Bring the guide back into view', onClick: () => sketch.centerGuide()}, 'Center')));
+           e('div', {className: 'pair'},
+             e('select', {'aria-label': 'Guide', title: 'Guide', value: state.guide || '',
+                          onChange: ev => {
+                            sketch.setGuide(ev.target.value || null);
+                            ev.target.blur();
+                          }},
+               e('option', {value: ''}, 'No guide'),
+               Object.entries(GUIDE_KINDS).map(([id, {name}]) => e('option', {key: id, value: id}, name))),
+             !state.guide ? null : e(React.Fragment, {},
+               e(Button, {label: 'Keep strokes on the guide (S)', pressed: state.snap,
+                          onClick: () => sketch.toggleSnap()}, 'Snap'),
+               e(Button, {label: 'Move the guide by dragging its points (G)', pressed: state.adjustGuide,
+                          onClick: () => sketch.toggleAdjustGuide()}, 'Adjust'),
+               e(Button, {label: 'Bring the guide back into view', onClick: () => sketch.centerGuide()}, 'Center'))),
+           state.guide !== 'bezier' ? null : e('div', {className: 'pair'},
+             e(Button, {label: 'Remove the selected point (Delete)', disabled: !state.canRemovePoint,
+                        onClick: () => sketch.removePoint()}, 'Remove point'),
+             e(Button, {label: 'Go back to a simple curve', onClick: () => sketch.startPathOver()}, 'Start over')));
 };
 
 const ExportPanel = ({state, sketch}) => {
@@ -187,6 +192,7 @@ function shortcut(ev, sketch) {
   case '0': sketch.zoomTo(1); return true;
   case 's': sketch.toggleSnap(); return true;
   case 'g': sketch.toggleAdjustGuide(); return true;
+  case 'delete': case 'backspace': sketch.removePoint(); return true;
   case 'escape':
     if (sketch.exporting) {
       sketch.cancelExport();

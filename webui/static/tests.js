@@ -2,6 +2,7 @@
 // several tabs, open /tests?shard=0/4, /tests?shard=1/4, and so on.
 
 import {Autosave} from './autosave.js';
+import {controlsOf, insertNode, moveControl, newNode, pathShape, setCusp} from './bezier-path.js';
 import {makeBrush} from './brushes.js';
 import {Engine, segmentNearTile} from './engine.js';
 import {exportJPEG, exportSize, renderRegion} from './export-jpeg.js';
@@ -508,25 +509,31 @@ test('one- and two-point perspectives have an up direction, which settles uprigh
   equal(guides.current, {points: [], snap: true, up: 0}, 'a guide saved without an up direction');
 });
 
+// nodes returns path nodes at some positions.
+const nodes = (...positions) => positions.map(([x, y]) => newNode(x, y));
+
+// strokeAlong returns the segments drawn by following guides through positions.
+function strokeAlong(guides, positions) {
+  const follower = guides.follow(10);
+  const path = new StrokePath();
+  const segments = positions.flatMap(([x, y]) =>
+    follower.add(x, y, 0.5, 0, 0).flatMap(sample => path.add(...sample)));
+  return segments.concat(path.finish());
+}
+
 test('strokes stay on lines, circles and curves', () => {
   const shapes = {
     line: [{x: 100, y: 100}, {x: 900, y: 500}],
     circle: [{x: 500, y: 300}, {x: 900, y: 300}],
-    bezier: [{x: 100, y: 500}, {x: 200, y: -300}, {x: 800, y: -300}, {x: 900, y: 500}],
+    bezier: nodes([100, 500], [300, 50], [500, -100], [700, 50], [900, 500]),
   };
   for (const [kind, points] of Object.entries(shapes)) {
     const guides = new Guides();
     guides.use(kind, AREA);
     guides.current.points = points;
     const shape = shapeOf(kind, points);
-    const follower = guides.follow(10);
-    const path = new StrokePath();
-    const segments = [];
     // A few samples, far apart and some way off.
-    for (const [x, y] of [[90, 480], [260, 60], [500, -80], [760, 70], [930, 520]]) {
-      follower.add(x, y, 0.5, 0, 0).forEach(sample => segments.push(...path.add(...sample)));
-    }
-    segments.push(...path.finish());
+    const segments = strokeAlong(guides, [[90, 480], [260, 60], [500, -80], [760, 70], [930, 520]]);
     let length = 0;
     for (const {a, b} of segments) {
       length += Math.hypot(b.x - a.x, b.y - a.y);
@@ -549,7 +556,12 @@ test('a stroke around a circle goes all the way, and never cuts across', () => {
 
 test('a stroke does not jump between the parts of a curve that crosses itself', () => {
   // A loop, whose two arms cross at x = 500.
-  const shape = shapeOf('bezier', [{x: 100, y: 500}, {x: 1300, y: -300}, {x: -300, y: -300}, {x: 900, y: 500}]);
+  const guides = new Guides();
+  // As saved before curves could have more than one segment.
+  guides.load({active: 'bezier', settings: {bezier: {snap: true, points: [
+    {x: 100, y: 500}, {x: 1300, y: -300}, {x: -300, y: -300}, {x: 900, y: 500}]}}});
+  const shape = shapeOf('bezier', guides.current.points);
+  equal(shape.at(0.5), {x: 500, y: -100}, 'middle of the old curve');
   let t = shape.nearest(shape.at(0.05), null);
   for (let i = 5; i <= 95; i++) {
     const next = shape.nearest(shape.at(i / 100), t);
@@ -564,11 +576,92 @@ test('moving a guide’s point takes along the ones that belong to it', () => {
   guides.movePoint(0, 0, 0);
   equal(guides.current.points, [{x: 0, y: 0}, {x: 100, y: 0}], 'circle');
   guides.use('bezier', AREA);
-  const [, b, c, d] = guides.current.points;
-  guides.movePoint(3, d.x + 10, d.y + 20);
-  equal(guides.current.points.slice(1), [b, {x: c.x + 10, y: c.y + 20}, {x: d.x + 10, y: d.y + 20}], 'curve');
   guides.use('circle', AREA);
   equal(guides.current.points[0], {x: 0, y: 0}, 'the circle, after using another guide');
+});
+
+test('a path goes smoothly through its nodes, except at corners', () => {
+  const path = nodes([0, 0], [100, 0], [100, 200], [300, 200]);
+  // The angle that the path turns through at a node.
+  const turn = (list, i) => {
+    const control = controlsOf(list)[i];
+    const angle = (p, q) => Math.atan2(q.y - p.y, q.x - p.x);
+    const by = angle(list[i], control.out) - angle(control.in, list[i]);
+    return Math.abs(Math.atan2(Math.sin(by), Math.cos(by)));
+  };
+  const shape = pathShape(path);
+  path.forEach(({x, y}, i) => equal(shape.at(i), {x, y}, `node ${i}`));
+  check(turn(path, 1) < 1e-9 && turn(path, 2) < 1e-9, 'it isn’t smooth');
+  check(Math.abs(turn(setCusp(setCusp(path, 1, true), 2, true), 1) - Math.PI / 2) < 1e-9, 'it isn’t a right angle');
+  equal(setCusp(setCusp(path, 1, true), 1, false), path, 'path after making a corner smooth again');
+  check(turn(nodes([0, 0], [100, 0], [0, 0]), 1) < 1e-9, 'doubling back isn’t smooth');
+  check(Object.values(pathShape(nodes([5, 5], [5, 5], [5, 5])).at(1.5)).every(n => n === 5), 'nodes in the same place');
+
+  // Adjusting one control point turns the other, except at a corner.
+  const adjusted = moveControl(moveControl(path, 1, 'in', 60, 0), 1, 'out', 100, 90);
+  check(turn(adjusted, 1) < 1e-9, 'it isn’t smooth after adjusting it');
+  equal(Math.round(Math.hypot(adjusted[1].in.x, adjusted[1].in.y)), 40, 'length of the other side');
+  const corner = moveControl(moveControl(setCusp(path, 1, true), 1, 'in', 60, 0), 1, 'out', 100, 90);
+  equal(corner[1].in, {x: -40, y: 0}, 'other side of a corner');
+
+  // Adding a node to a curve adjusted by hand doesn't change it.
+  const byHand = moveControl(moveControl(nodes([0, 0], [300, 0]), 0, 'out', 50, 200), 1, 'in', 200, -150);
+  const before = pathShape(byHand);
+  const after = pathShape(insertNode(byHand, 0.25));
+  for (const t of [0.1, 0.25, 0.6, 0.9]) {
+    const [p, q] = [before.at(t), after.at(t < 0.25 ? t / 0.25 : 1 + (t - 0.25) / 0.75)];
+    check(Math.hypot(p.x - q.x, p.y - q.y) < 1e-9, `the curve changed at ${t}`);
+  }
+});
+
+test('strokes turn sharply at a corner, even if the pen cuts across it', () => {
+  const guides = new Guides();
+  guides.use('bezier', AREA);
+  guides.current.points = setCusp(nodes([0, 0], [400, 0], [400, 400]), 1, true);
+  for (const inside of [0, 5, 60]) {
+    const pen = [];
+    for (let i = 0; i <= 20; i++) {
+      pen.push([(400 - inside) * i / 20, inside]);
+    }
+    for (let i = 1; i <= 20; i++) {
+      pen.push([400 - inside, inside + (400 - inside) * i / 20]);
+    }
+    const segments = strokeAlong(guides, pen);
+    const closest = Math.min(...segments.map(({b}) => Math.hypot(b.x - 400, b.y)));
+    check(closest < 0.2, `${inside} pixels inside, the stroke only got within ${closest} of the corner`);
+    const {b} = segments.at(-1);
+    check(Math.hypot(b.x - 400, b.y - 400) < 0.1, `${inside} pixels inside, the stroke ended at ${b.x}, ${b.y}`);
+    segments.forEach(({b: {x, y}}) => check(Math.min(Math.abs(y), Math.abs(x - 400)) < 0.2, `strayed at ${x}, ${y}`));
+  }
+});
+
+test('points can be added to either end of a path, or in the middle', () => {
+  const guides = new Guides();
+  guides.use('bezier', AREA);
+  guides.current.points = nodes([100, 0], [300, 0]);
+  const xs = () => guides.current.points.map(p => Math.round(p.x));
+  equal([guides.onPath(200, 15, 10), guides.onPath(420, 0, 10)], [null, null], 'positions off the path');
+  guides.insertNode(guides.onPath(200, 5, 10));
+  equal([xs(), guides.selected], [[100, 200, 300], 1], 'on the path');
+  guides.toggleCorner(1);
+  equal(guides.current.points.map(p => p.cusp), [false, true, false], 'corners');
+  equal([0, 1, 2].map(i => guides.isEnd(i)), [true, false, true], 'ends');
+  guides.extend(2);
+  guides.movePoint(guides.selected, 500, 0);
+  guides.extend(0);
+  guides.movePoint(guides.selected, 0, 80);
+  equal([xs(), guides.selected], [[0, 100, 200, 300, 500], 0], 'beyond the ends');
+  const before = guides.shape();
+  while (guides.canRemove()) {
+    guides.removeNode();
+  }
+  equal(xs(), [300, 500], 'after removing as many as possible');
+  guides.restore(before);
+  equal(guides.shape(), before, 'after restoring it');
+  guides.center({x: 0, y: 0, width: 600, height: 600});
+  equal(xs(), [50, 150, 250, 350, 550], 'after centering it');
+  guides.startOver(AREA);
+  equal([xs(), guides.selected], [[350, 500, 650], -1], 'after starting over');
 });
 
 test('guide lines are cut off at the edges of the screen', () => {
@@ -608,6 +701,7 @@ test('a saved file opens as the same sketch, and drawing during the save is left
 
 test('damaged files are refused, and leave the sketch alone', async () => {
   const guides = new Guides();
+  guides.use('bezier', AREA);
   guides.use('line', AREA);
   const good = new Uint8Array(await (await writeSketch(await sampleSketch(), new View(), guides)).arrayBuffer());
   const {header, dataStart} = await readHeader(new Blob([good]));
@@ -638,6 +732,8 @@ test('damaged files are refused, and leave the sketch alone', async () => {
     'guide with a missing point': withHeader(h => { h.guides.settings.line.points.pop(); }),
     'guide point that isn’t a number': withHeader(h => { h.guides.settings.line.points[0].x = null; }),
     'up direction that isn’t a number': withHeader(h => { h.guides.settings.line.up = 'up'; }),
+    'corner that isn’t true or false': withHeader(h => { h.guides.settings.bezier.points[1].cusp = 1; }),
+    'control point that isn’t one': withHeader(h => { h.guides.settings.bezier.points[1].in = {x: 1}; }),
     'active guide without settings': withHeader(h => { h.guides.settings = {}; }),
     'negative offset': withHeader(h => { firstTile(h).offsets[0] = -5; }),
     'offset past the end': withHeader(h => { firstTile(h).offsets[1] = 1e12; }),

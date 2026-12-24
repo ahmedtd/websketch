@@ -1,11 +1,13 @@
 // Shows the current guide over the canvas.  It is never part of the picture.
 
+import {controlsOf, segmentsOf} from './bezier-path.js';
 import {isPerspective, linesFrom} from './guides.js';
 
 const SVG = 'http://www.w3.org/2000/svg';
 
 // In CSS pixels.
 const HANDLE_RADIUS = 9;
+const CONTROL_RADIUS = 6;
 const GRAB_RADIUS = 18;
 const ARROW_LENGTH = 60;
 
@@ -23,7 +25,7 @@ export class GuideOverlay {
     this.faint = [add('path', 'guide-halo faint'), add('path', 'guide-line faint')];
     this.strong = [add('path', 'guide-halo'), add('path', 'guide-line')];
     this.arrow = [add('path', 'guide-arrow-halo'), add('path', 'guide-arrow')];
-    this.addHandle = () => add('circle', 'guide-handle');
+    this.addHandle = () => add('rect', 'guide-handle');
     this.handles = [];
   }
 
@@ -75,11 +77,15 @@ export class GuideOverlay {
       const r = Math.hypot(edge.x - center.x, edge.y - center.y);
       strong = `M${center.x - r} ${center.y}a${r} ${r} 0 1 0 ${2 * r} 0a${r} ${r} 0 1 0 ${-2 * r} 0`;
     } else {
-      const [a, b, c, d] = points;
-      strong = `M${a.x} ${a.y}C${b.x} ${b.y} ${c.x} ${c.y} ${d.x} ${d.y}`;
-      if (adjust) {
-        faint = segment(a, b.x - a.x, b.y - a.y, 0, 1) + segment(d, c.x - d.x, c.y - d.y, 0, 1);
-      }
+      segmentsOf(guide.points).forEach((curve, i) => {
+        const [a, b, c, d] = curve.map(toScreen);
+        strong += `${i === 0 ? `M${a.x} ${a.y}` : ''}C${b.x} ${b.y} ${c.x} ${c.y} ${d.x} ${d.y}`;
+      });
+    }
+    for (const control of adjust ? grabPoints(guides, scale).filter(({part}) => part === 'control') : []) {
+      const node = points[control.index];
+      const end = toScreen(control);
+      faint += segment(node, end.x - node.x, end.y - node.y, 0, 1);
     }
     this.strong.forEach(path => path.setAttribute('d', strong));
     this.faint.forEach(path => path.setAttribute('d', faint));
@@ -87,16 +93,24 @@ export class GuideOverlay {
     const arrow = adjust && guides.arrow(ARROW_LENGTH / scale);
     this.arrow.forEach(path => path.setAttribute('d', arrow ? arrowPath(toScreen(arrow.from), toScreen(arrow.to)) : ''));
 
-    while (this.handles.length < points.length) {
+    const shown = adjust ? grabPoints(guides, scale).filter(({part}) => part !== 'arrow') :
+        isPerspective(guides.active) ? guide.points : [];
+    while (this.handles.length < shown.length) {
       this.handles.push(this.addHandle());
     }
     this.handles.forEach((handle, i) => {
-      const point = points[i];
-      handle.toggleAttribute('hidden', !point || (!adjust && !isPerspective(guides.active)));
+      const point = shown[i];
+      handle.toggleAttribute('hidden', !point);
       if (point) {
-        handle.setAttribute('cx', point.x);
-        handle.setAttribute('cy', point.y);
-        handle.setAttribute('r', adjust ? HANDLE_RADIUS : 3);
+        const {x, y} = toScreen(point);
+        const radius = !adjust ? 3 : point.part === 'control' ? CONTROL_RADIUS : HANDLE_RADIUS;
+        const corner = point.part === 'point' && guide.points[point.index].cusp;
+        for (const [name, value] of Object.entries({x: x - radius, y: y - radius, width: 2 * radius, height: 2 * radius,
+                                                    rx: corner ? 0 : radius})) {
+          handle.setAttribute(name, value);
+        }
+        handle.classList.toggle('control', point.part === 'control');
+        handle.classList.toggle('selected', point.part === 'point' && point.index === guides.selected);
       }
     });
   }
@@ -111,12 +125,29 @@ function arrowPath(from, to) {
   return `M${from.x} ${from.y}L${to.x} ${to.y}M${side(1)}L${to.x} ${to.y}L${side(-1)}`;
 }
 
-// grabPoints returns the world positions of everything that can be dragged: the
-// current guide's points, then the tip of its arrow if it has one.  scale is CSS
-// pixels per world pixel.
+// grabPoints returns everything that can be dragged, as {part, x, y}, in world
+// coordinates.  part is one of:
+//   'point'    one of the current guide's points, at index
+//   'control'  a control point of the path's selected node, which is at index.
+//              side is 'in' or 'out'
+//   'arrow'    the tip of a perspective's arrow
+// scale is CSS pixels per world pixel.
 export function grabPoints(guides, scale) {
+  const {points} = guides.current;
+  const parts = points.map(({x, y}, index) => ({part: 'point', index, x, y}));
+  if (guides.active === 'bezier' && guides.selected >= 0) {
+    const index = guides.selected;
+    for (const [side, control] of Object.entries(controlsOf(points)[index])) {
+      if (control) {
+        parts.push({part: 'control', index, side, ...control});
+      }
+    }
+  }
   const arrow = guides.arrow(ARROW_LENGTH / scale);
-  return arrow ? [...guides.current.points, arrow.to] : guides.current.points;
+  if (arrow) {
+    parts.push({part: 'arrow', ...arrow.to});
+  }
+  return parts;
 }
 
 // handleAt returns the index of the point nearest (x, y) and close enough to
