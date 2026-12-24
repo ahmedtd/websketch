@@ -4,7 +4,9 @@ import (
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -32,6 +34,8 @@ func TestRoutes(t *testing.T) {
 		{"GET", "/device-check", 200, "text/html; charset=utf-8"},
 		{"GET", "/tests", 200, "text/html; charset=utf-8"},
 		{"GET", "/app.js", 200, "text/javascript; charset=utf-8"},
+		{"GET", "/manifest.webmanifest", 200, "application/manifest+json"},
+		{"GET", "/icons/icon-192.png", 200, "image/png"},
 		{"GET", "/shaders/device-check.wgsl", 200, "text/wgsl; charset=utf-8"},
 		{"GET", "/missing.js", 404, ""},
 		{"GET", "/shaders", 404, ""},
@@ -103,5 +107,36 @@ func TestURLsAreRelative(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestReleaseListsEveryFile(t *testing.T) {
+	first, second := t.TempDir(), t.TempDir()
+	for _, dir := range []string{first, second} {
+		if err := WriteRelease(Static(), dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(dir string) string {
+		content, err := os.ReadFile(filepath.Join(dir, "sw.js"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(content)
+	}
+	worker := read(first)
+	if worker != read(second) {
+		t.Error("the same files made two different releases")
+	}
+	for _, name := range []string{"index.html", "app.js", "shaders/tiles.wgsl", "vendor/react.production.min.js", "icons/icon-512.png"} {
+		if !strings.Contains(worker, `"`+name+`": "`) {
+			t.Errorf("%s isn't in the service worker's list", name)
+		}
+		if _, err := os.Stat(filepath.Join(first, name)); err != nil {
+			t.Error(err)
+		}
+	}
+	if strings.Contains(worker, "const RELEASE = '';") || strings.Contains(worker, `"sw.js"`) {
+		t.Error("the service worker wasn't filled in correctly")
 	}
 }

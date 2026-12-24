@@ -1,4 +1,4 @@
-# Tests the project, then publishes webui/static to GitHub Pages.
+# Tests the project, then publishes the static files to GitHub Pages.
 name: Pages
 
 on:
@@ -23,9 +23,10 @@ jobs:
           go-version-file: go.mod
           cache: false
       - run: go vet ./... && go test ./...
+      - run: go run ./cmd/build-site _site
       - uses: actions/upload-pages-artifact@v5
         with:
-          path: webui/static
+          path: _site
 
   deploy:
     needs: build

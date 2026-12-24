@@ -115,6 +115,8 @@ const FileOptions = ({state, sketch, close}) => {
   return e('section', {'aria-label': 'File'},
            e('p', {className: 'status'},
              (state.fileName ? state.fileName + (state.unsaved ? ' (edited)' : '') + ' · ' : '') + AUTOSAVE_TEXT[state.autosave]),
+           !state.updateReady ? null :
+             e(Button, {label: 'Reload to use the new version', onClick: then(() => sketch.update())}, 'Update Websketch'),
            e('div', {className: 'pair'},
              e(Button, {label: 'New sketch', onClick: then(() => sketch.newSketch())}, 'New'),
              e(Button, {label: 'Open a sketch (Ctrl+O)', onClick: then(() => sketch.open())}, 'Open')),
@@ -163,7 +165,7 @@ const Menu = ({open, setOpen, ...props}) => {
            open ? e('div', {className: 'menu-backdrop', onPointerDown: close}) : null,
            e('div', {className: 'panel menu-button'},
              e(Button, {label: 'Menu', 'aria-expanded': open, 'aria-controls': 'menu', onClick: () => setOpen(!open)},
-               '☰ Menu')),
+               props.state.updateReady ? '☰ Menu •' : '☰ Menu')),
            open ? e('div', {id: 'menu', className: 'panel menu'},
                     e(FileOptions, {...props, close}), e(GuideOptions, props), e(ZoomOptions, props)) : null);
 };

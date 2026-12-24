@@ -53,6 +53,7 @@ export class Autosave {
     this.timer = 0;
     this.saving = null;
     this.changedAgain = false;
+    this.hurry = false;
   }
 
   // start restores the last sketch, if there is one, and resolves to whether
@@ -125,9 +126,19 @@ export class Autosave {
     this.timer = setTimeout(() => this.save(), DELAY_MS);
   }
 
+  // flush saves any changes without waiting, since the page may be about to go away.
+  async flush() {
+    if (this.saving) {
+      this.hurry = true;
+    } else if (this.timer) {
+      await this.save();
+    }
+  }
+
   // save saves now.
   async save() {
     clearTimeout(this.timer);
+    this.timer = 0;
     this.changedAgain = false;
     this.saving = this.write();
     let failure = null;
@@ -137,8 +148,12 @@ export class Autosave {
       failure = err;
     }
     this.saving = null;
+    const {hurry} = this;
+    this.hurry = false;
     if (failure) {
       this.onStatus('failed', 'Autosave failed: ' + failure.message + '. Save to a file to be safe.');
+    } else if (this.changedAgain && hurry) {
+      await this.save();
     } else if (this.changedAgain) {
       this.changed();
     } else {

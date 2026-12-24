@@ -12,6 +12,7 @@ import {attachInput} from './input.js';
 import {GuideOverlay, grabPoints, handleAt} from './guide-overlay.js';
 import {Guides} from './guides.js';
 import {readSketch, writeSketch} from './sketch-file.js';
+import {watchForUpdates} from './updates.js';
 import {View} from './view.js';
 
 const ZOOM_STEP = Math.SQRT2;
@@ -76,6 +77,7 @@ export class Sketch {
 
     this.fatal = '';
     this.message = '';
+    this.updateReady = false;  // Whether reloading would give a new release.
     this.busy = '';            // What is happening that prevents drawing.
     this.autosaveStatus = 'off';
     this.saveTarget = null;    // The file to save to, from pickSaveTarget.
@@ -133,6 +135,21 @@ export class Sketch {
       }
     };
     window.addEventListener('beforeunload', this.onBeforeUnload);
+    // Phones and tablets often stop apps in the background, without warning.
+    this.onVisibilityChange = () => {
+      if (document.hidden) {
+        this.autosave.flush();
+      }
+    };
+    document.addEventListener('visibilitychange', this.onVisibilityChange);
+    // Ask the browser not to clear the autosaved sketch when space runs low.
+    if (navigator.storage && navigator.storage.persist) {
+      navigator.storage.persist().catch(() => {});
+    }
+    watchForUpdates(() => {
+      this.updateReady = true;
+      this.emit();
+    }).catch(err => console.warn('Working offline isn’t available: ' + err.message));
     this.redraw();
     this.emit();
   }
@@ -143,6 +160,7 @@ export class Sketch {
       this.detachInput();
     }
     window.removeEventListener('beforeunload', this.onBeforeUnload);
+    document.removeEventListener('visibilitychange', this.onVisibilityChange);
     this.observer.disconnect();
     cancelAnimationFrame(this.frame);
     this.device.destroy();
@@ -156,6 +174,7 @@ export class Sketch {
       fatal: this.fatal,
       message: this.message,
       busy: this.busy,
+      updateReady: this.updateReady,
       tool: this.tool,
       color: this.color,
       ...this.toolSettings[this.tool],
@@ -741,6 +760,14 @@ export class Sketch {
         this.saveTarget = target;
         this.unsaved = false;
       }
+    });
+  }
+
+  // update reloads the page to use a new release.
+  update() {
+    return this.whileBusy('Updating…', async () => {
+      await this.autosave.flush();
+      location.reload();
     });
   }
 

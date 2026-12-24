@@ -781,6 +781,18 @@ test('autosave restores the sketch, and only writes what changed', async () => {
   });
   equal(stored, engine.layers.reduce((sum, layer) => sum + layer.tiles.size, 0), 'stored tiles');
 
+  // Changes are written at once when the page may be about to go away, even those
+  // made while already saving.
+  drawLine(engine, [[10, 10], [100, 200]]);
+  engine.endStroke();
+  autosave.changed();
+  const flushing = autosave.flush();
+  engine.addLayer('Late');
+  autosave.changed();
+  autosave.flush();
+  await flushing;
+  equal([statuses.at(-1), autosave.timer], ['saved', 0], 'status after flushing');
+
   // The first one still holds the lock on the name, as another tab would.
   const other = new Autosave(await Engine.create(device, FORMAT), new View(), new Guides(), () => {}, name);
   check(!await other.start() && !other.enabled, 'two tabs are saving to the same place');

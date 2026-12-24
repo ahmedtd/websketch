@@ -19,12 +19,13 @@ To run them faster, split them between tabs with `/tests?shard=0/4`,
 ## Hosting
 
 The app is only static files, so it also runs without the Go server. Every push
-to `main` publishes `webui/static` to GitHub Pages, using
-`.github/workflows/pages.yml`. The site lives in a subdirectory there, so URLs
-in the static files must be relative.
+to `main` publishes it to GitHub Pages, using `.github/workflows/pages.yml`. The
+site lives in a subdirectory there, so URLs in the static files must be relative.
 
-Pages lets browsers reuse files for about 10 minutes, so a reload soon after a
-deploy can mix old and new files.
+`go run ./cmd/build-site <directory>` makes the published copy. It differs only in
+`sw.js`, the service worker, which gets a list of the files. With that, the app
+works offline, and each release is downloaded as a whole before it is used. The
+Go server leaves the list empty, so it always serves the current files.
 
 ## Controls
 
@@ -56,7 +57,10 @@ format is described in `webui/static/sketch-file.js`.
 
 ## Using it from a tablet
 
-The simplest way is to open <https://ahmedtd.github.io/websketch/>. To test local
+The simplest way is to open <https://ahmedtd.github.io/websketch/>. On Android,
+choose "Install app" or "Add to home screen" in Chrome's menu to use it as an app,
+which also works offline. When there is a new version, the menu button shows a dot
+and the menu offers to update. To test local
 changes, note that browsers only allow WebGPU on `localhost` or over HTTPS.
 
 **Android, over USB:** with USB debugging on, run `adb reverse tcp:8080 tcp:8080`,

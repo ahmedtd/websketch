@@ -31,11 +31,13 @@ func Static() fs.FS {
 // of any other kind are not served.  We don't use mime.TypeByExtension,
 // because its answers depend on the host's /etc/mime.types.
 var contentTypes = map[string]string{
-	".css":  "text/css; charset=utf-8",
-	".html": "text/html; charset=utf-8",
-	".js":   "text/javascript; charset=utf-8",
-	".svg":  "image/svg+xml",
-	".wgsl": "text/wgsl; charset=utf-8",
+	".css":         "text/css; charset=utf-8",
+	".html":        "text/html; charset=utf-8",
+	".js":          "text/javascript; charset=utf-8",
+	".png":         "image/png",
+	".svg":         "image/svg+xml",
+	".webmanifest": "application/manifest+json",
+	".wgsl":        "text/wgsl; charset=utf-8",
 }
 
 // pages maps the paths of HTML pages to the files that hold them.
