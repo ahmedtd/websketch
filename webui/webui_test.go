@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path"
+	"regexp"
+	"strings"
 	"testing"
 )
 
@@ -70,5 +72,36 @@ func TestRevalidation(t *testing.T) {
 	}
 	if w := do("GET", "/app.js", `"other"`); w.Code != http.StatusOK {
 		t.Errorf("stale ETag: got status %d, want 200", w.Code)
+	}
+}
+
+// GitHub Pages serves the files from a subdirectory, where URLs that start
+// with a slash would miss them.
+func TestURLsAreRelative(t *testing.T) {
+	rooted := regexp.MustCompile("(from |import |import\\(|fetch\\(|loadShader\\(device, |href[=:] ?|src[=:] ?|url\\()[\"'`]?/")
+	files := Static()
+	err := fs.WalkDir(files, ".", func(name string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if name == "vendor" {
+			return fs.SkipDir
+		}
+		if d.IsDir() {
+			return nil
+		}
+		content, err := fs.ReadFile(files, name)
+		if err != nil {
+			return err
+		}
+		for i, line := range strings.Split(string(content), "\n") {
+			if rooted.MatchString(line) {
+				t.Errorf("%s:%d: URL is not relative: %s", name, i+1, strings.TrimSpace(line))
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }

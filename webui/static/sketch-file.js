@@ -25,10 +25,10 @@
 // from the end of the header.  Once decompressed, that is 256 rows of 256
 // pixels.  Places with no tile are empty.
 
-import {gunzip, gzip} from '/compress.js';
-import {newLayer} from '/engine.js';
-import {TILE_SIZE, tileKey} from '/tiles.js';
-import {MAX_SCALE, MIN_SCALE} from '/view.js';
+import {gunzip, gzip} from './compress.js';
+import {newLayer} from './engine.js';
+import {TILE_SIZE, tileKey} from './tiles.js';
+import {MAX_SCALE, MIN_SCALE} from './view.js';
 
 const FIXED = {
   format: 'websketch',

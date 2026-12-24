@@ -1,7 +1,7 @@
 // Checks that this device can do what the painting engine needs, by doing it
 // and reading back the pixels.
 
-import {loadShader, openGPU} from '/gpu.js';
+import {loadShader, openGPU} from './gpu.js';
 
 const SIZE = 256;
 
@@ -38,7 +38,7 @@ function draw(device, pipeline, view, instances, bindGroup) {
 }
 
 async function checkPainting(device) {
-  const module = await loadShader(device, '/shaders/device-check.wgsl');
+  const module = await loadShader(device, 'shaders/device-check.wgsl');
   const pipeline = (entryPoint, target) => device.createRenderPipelineAsync({
     layout: 'auto',
     vertex: {module, entryPoint: 'fullscreen'},

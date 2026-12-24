@@ -29,10 +29,10 @@ export async function openGPU() {
   }
 }
 
-// loadShader fetches and compiles a WGSL file.  Compile errors throw, with the
-// position of the first one.
+// loadShader fetches and compiles a WGSL file, named relative to this module.
+// Compile errors throw, with the position of the first one.
 export async function loadShader(device, url) {
-  const response = await fetch(url);
+  const response = await fetch(new URL(url, import.meta.url));
   if (!response.ok) {
     throw new Error(`Loading ${url} failed: ${response.status}`);
   }

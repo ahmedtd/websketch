@@ -1,17 +1,17 @@
 // Tests that need a browser.  Open /tests to run them.  To split them between
 // several tabs, open /tests?shard=0/4, /tests?shard=1/4, and so on.
 
-import {Autosave} from '/autosave.js';
-import {makeBrush} from '/brushes.js';
-import {Engine, segmentNearTile} from '/engine.js';
-import {exportJPEG, exportSize, renderRegion} from '/export-jpeg.js';
-import {openGPU} from '/gpu.js';
-import {tiltOf} from '/input.js';
-import {readHeader, readSketch, writeSketch} from '/sketch-file.js';
-import {Spray} from '/spray.js';
-import {StrokePath} from '/stroke-path.js';
-import {TILE_SIZE, tileKey, tileRange} from '/tiles.js';
-import {MAX_SCALE, MIN_SCALE, View} from '/view.js';
+import {Autosave} from './autosave.js';
+import {makeBrush} from './brushes.js';
+import {Engine, segmentNearTile} from './engine.js';
+import {exportJPEG, exportSize, renderRegion} from './export-jpeg.js';
+import {openGPU} from './gpu.js';
+import {tiltOf} from './input.js';
+import {readHeader, readSketch, writeSketch} from './sketch-file.js';
+import {Spray} from './spray.js';
+import {StrokePath} from './stroke-path.js';
+import {TILE_SIZE, tileKey, tileRange} from './tiles.js';
+import {MAX_SCALE, MIN_SCALE, View} from './view.js';
 
 const tests = [];
 const test = (name, fn) => tests.push({name, fn});

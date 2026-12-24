@@ -5,7 +5,7 @@
 // eraser end of a pen erases, whatever the tool.
 // Fingers never draw: one moves the view, and two also zoom it.
 
-import {samplesOf} from '/pointer-stats.js';
+import {samplesOf} from './pointer-stats.js';
 
 // Touches this soon after the pen was last near the screen are probably the
 // hand holding it.

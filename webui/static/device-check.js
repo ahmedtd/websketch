@@ -1,8 +1,8 @@
 // The device check page: reports whether this browser, GPU and pen can run
 // Websketch well.
 
-import {checkGPU} from '/gpu-check.js';
-import {PointerStats, samplesOf} from '/pointer-stats.js';
+import {checkGPU} from './gpu-check.js';
+import {PointerStats, samplesOf} from './pointer-stats.js';
 
 const e = React.createElement;
 

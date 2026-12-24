@@ -1,8 +1,8 @@
 // The sketching page's user interface.
 
-import {TOOLS} from '/brushes.js';
-import {exportSize} from '/export-jpeg.js';
-import {Sketch} from '/sketch.js';
+import {TOOLS} from './brushes.js';
+import {exportSize} from './export-jpeg.js';
+import {Sketch} from './sketch.js';
 
 const e = React.createElement;
 
@@ -230,7 +230,7 @@ const App = () => {
                e(Button, {label: 'Dismiss', onClick: () => sketch.say('')}, 'OK')) : null),
            fatal ? e('div', {className: 'notice'},
                      e('p', {role: 'alert'}, 'Websketch can’t run here. ' + fatal),
-                     e('a', {href: '/device-check'}, 'Check this device')) : null);
+                     e('a', {href: 'device-check'}, 'Check this device')) : null);
 };
 
 ReactDOM.createRoot(document.getElementById('root')).render(e(App));

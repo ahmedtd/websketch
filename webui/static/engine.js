@@ -4,11 +4,11 @@
 // it covers each pixel.  It is shown on top of the active layer while drawing,
 // and merged into the layer's tiles when it ends.
 
-import {loadShader} from '/gpu.js';
-import {History} from '/history.js';
-import {Spray} from '/spray.js';
-import {StrokePath} from '/stroke-path.js';
-import {LEVELS, TILE_SIZE, TilePool, tileKey, tileRange} from '/tiles.js';
+import {loadShader} from './gpu.js';
+import {History} from './history.js';
+import {Spray} from './spray.js';
+import {StrokePath} from './stroke-path.js';
+import {LEVELS, TILE_SIZE, TilePool, tileKey, tileRange} from './tiles.js';
 
 const PAPER = {r: 1, g: 1, b: 1, a: 1};
 
@@ -69,9 +69,9 @@ export class Engine {
   // create returns an engine whose draw method targets textures of targetFormat.
   static async create(device, targetFormat) {
     const [segments, dabs, tiles] = await Promise.all([
-      loadShader(device, '/shaders/segments.wgsl'),
-      loadShader(device, '/shaders/dabs.wgsl'),
-      loadShader(device, '/shaders/tiles.wgsl'),
+      loadShader(device, 'shaders/segments.wgsl'),
+      loadShader(device, 'shaders/dabs.wgsl'),
+      loadShader(device, 'shaders/tiles.wgsl'),
     ]);
     const instances = (floats, formats) => {
       const attributes = [];

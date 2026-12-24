@@ -2,15 +2,15 @@
 // and autosave.  This is all outside React, so that drawing never waits for the
 // UI to render.
 
-import {Autosave} from '/autosave.js';
-import {TOOLS, makeBrush} from '/brushes.js';
-import {Engine, newLayer} from '/engine.js';
-import {exportJPEG} from '/export-jpeg.js';
-import {FILE_TYPES, pickSaveTarget, pickSketch} from '/files.js';
-import {openGPU} from '/gpu.js';
-import {attachInput} from '/input.js';
-import {readSketch, writeSketch} from '/sketch-file.js';
-import {View} from '/view.js';
+import {Autosave} from './autosave.js';
+import {TOOLS, makeBrush} from './brushes.js';
+import {Engine, newLayer} from './engine.js';
+import {exportJPEG} from './export-jpeg.js';
+import {FILE_TYPES, pickSaveTarget, pickSketch} from './files.js';
+import {openGPU} from './gpu.js';
+import {attachInput} from './input.js';
+import {readSketch, writeSketch} from './sketch-file.js';
+import {View} from './view.js';
 
 const ZOOM_STEP = Math.SQRT2;
 

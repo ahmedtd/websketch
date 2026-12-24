@@ -4,8 +4,8 @@
 // Only tiles that changed since the last save are written.  Each save is a
 // single transaction, so a crash part way leaves the previous one intact.
 
-import {gzip} from '/compress.js';
-import {TILES_PER_BATCH, batches, loadSketch} from '/sketch-file.js';
+import {gzip} from './compress.js';
+import {TILES_PER_BATCH, batches, loadSketch} from './sketch-file.js';
 
 const DELAY_MS = 1000;
 

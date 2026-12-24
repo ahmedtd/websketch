@@ -1,6 +1,6 @@
 // Exporting part of the sketch as a JPEG.
 
-import {View} from '/view.js';
+import {View} from './view.js';
 
 // Limits on the size of the picture, in pixels.  JPEG itself allows sides up to
 // 65535, but browsers' canvases don't.
