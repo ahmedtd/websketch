@@ -100,7 +100,7 @@ export class Autosave {
     if (!sketch) {
       return false;
     }
-    await loadSketch(this.engine, sketch.layers, sketch.activeLayer, async ({id}) => {
+    await loadSketch(this.engine, sketch, async ({id}) => {
       const blob = await promised(this.database.transaction('tiles').objectStore('tiles').get(id));
       if (!blob) {
         throw new Error('part of it is missing');
@@ -164,14 +164,19 @@ export class Autosave {
   write() {
     const {engine, view, database} = this;
     const all = [];
+    const describe = tiles => {
+      const list = Array.from(tiles.values());
+      // Solid tiles have no pixels to store.
+      list.filter(tile => !tile.color).forEach(tile => all.push(tile));
+      return list.map(({id, x, y, color}) => color ? {id, x, y, color} : {id, x, y});
+    };
     const sketch = {
       view: {x: view.x, y: view.y, scale: view.scale},
       guides: structuredClone(this.guides.toJSON()),
       activeLayer: engine.layers.indexOf(engine.activeLayer),
-      layers: engine.layers.map(({name, visible, opacity, tiles}) => {
-        all.push(...tiles.values());
-        return {name, visible, opacity, tiles: Array.from(tiles.values(), ({id, x, y}) => ({id, x, y}))};
-      }),
+      layers: engine.layers.map(({name, visible, opacity, tiles}) =>
+        ({name, visible, opacity, tiles: describe(tiles)})),
+      mask: {visible: engine.mask.visible, inverted: engine.mask.inverted, tiles: describe(engine.mask.tiles)},
     };
 
     return engine.holdTiles(async () => {

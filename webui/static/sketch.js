@@ -3,14 +3,16 @@
 // UI to render.
 
 import {Autosave} from './autosave.js';
-import {TOOLS, makeBrush} from './brushes.js';
+import {TOOLS, makeBrush, parseColor} from './brushes.js';
 import {Engine, newLayer} from './engine.js';
 import {exportJPEG} from './export-jpeg.js';
+import {fill} from './fill.js';
 import {FILE_TYPES, pickSaveTarget, pickSketch} from './files.js';
 import {openGPU} from './gpu.js';
 import {attachInput} from './input.js';
 import {GuideOverlay, grabPoints, handleAt} from './guide-overlay.js';
 import {Guides} from './guides.js';
+import {History} from './history.js';
 import {readSketch, writeSketch} from './sketch-file.js';
 import {watchForUpdates} from './updates.js';
 import {View} from './view.js';
@@ -32,24 +34,29 @@ const DOUBLE_TAP_MOVE = 16;
 // How far the pen moves before a stroke picks a perspective line, in CSS pixels.
 const PICK_LINE_AFTER = 8;
 
+// How strongly to tint what the mask protects, while editing it and otherwise.
+const EDITING_TINT = 0.5;
+const TINT = 0.2;
+
 export class Sketch {
-  // start runs a sketch on a canvas.  cursor, selection and guideLayer (an <svg>)
-  // are elements to place over it.  onChange is called with a new state for the UI whenever it
+  // start runs a sketch on a canvas.  cursor, selection, and the <svg>s guideLayer
+  // and shapeLayer are elements to place over it.  onChange is called with a new state for the UI whenever it
   // changes; see currentState.
-  static async start(canvas, cursor, selection, guideLayer, onChange) {
+  static async start(canvas, cursor, selection, guideLayer, shapeLayer, onChange) {
     const {device} = await openGPU();
     const format = navigator.gpu.getPreferredCanvasFormat();
     const engine = await Engine.create(device, format);
-    const sketch = new Sketch(canvas, cursor, selection, guideLayer, onChange, device, engine);
+    const sketch = new Sketch(canvas, cursor, selection, guideLayer, shapeLayer, onChange, device, engine);
     await sketch.run(format);
     return sketch;
   }
 
-  constructor(canvas, cursor, selection, guideLayer, onChange, device, engine) {
+  constructor(canvas, cursor, selection, guideLayer, shapeLayer, onChange, device, engine) {
     this.canvas = canvas;
     this.cursor = cursor;
     this.selection = selection;
     this.guideOverlay = new GuideOverlay(guideLayer);
+    this.shapeOverlay = new GuideOverlay(shapeLayer);
     this.onChange = onChange;
     this.device = device;
     this.engine = engine;
@@ -60,6 +67,13 @@ export class Sketch {
     this.pointer = null;       // Where the pen or mouse is, in canvas pixels.
 
     this.guides = new Guides();
+    // {guides, history, stale} while placing a shape.  guides holds the shape, and
+    // history its changes.  The engine's stroke is then a preview of it, which is
+    // out of date if stale is set.
+    this.shape = null;
+    this.shapePressure = 0.5;
+    this.drawing = false;      // Whether the pen is making a stroke.
+    this.fillAt = null;        // Where the pen went down, in world coordinates, to fill.
     this.adjustGuide = true;   // Whether the guide's points can be moved.
     this.follower = null;      // What keeps the current stroke on the guide.
     // {target, dx, dy, before, extending}, while moving one of grabPoints.
@@ -166,10 +180,21 @@ export class Sketch {
     this.device.destroy();
   }
 
+  // editing is what the pen can adjust: the shape being placed, or else the guides.
+  get editing() {
+    return this.shape ? this.shape.guides : this.guides;
+  }
+
+  // canAdjust returns whether there is something with points to move.
+  canAdjust() {
+    return Boolean(this.editing.current) && (this.shape !== null || this.adjustGuide) && !this.exporting && !this.busy;
+  }
+
   // State for the UI.
 
   currentState() {
-    const {engine} = this;
+    const {engine, shape} = this;
+    const history = shape ? shape.history : engine.history;
     return {
       fatal: this.fatal,
       message: this.message,
@@ -179,8 +204,8 @@ export class Sketch {
       color: this.color,
       ...this.toolSettings[this.tool],
       scale: this.view.scale,
-      canUndo: engine.history.done.length > 0,
-      canRedo: engine.history.undone.length > 0,
+      canUndo: history.done.length > 0,
+      canRedo: history.undone.length > 0,
       layers: engine.layers.map(({id, name, visible, opacity}) => ({id, name, visible, opacity})),
       activeLayer: engine.activeLayer.id,
       autosave: this.autosaveStatus,
@@ -190,7 +215,11 @@ export class Sketch {
       guide: this.guides.active,
       snap: Boolean(this.guides.current && this.guides.current.snap),
       adjustGuide: this.adjustGuide,
-      canRemovePoint: this.guides.canRemove(),
+      canRemovePoint: this.editing.canRemove(),
+      shape: shape && {kind: shape.guides.active, closed: Boolean(shape.guides.current.closed),
+                       equal: Boolean(shape.guides.current.equal), pressure: this.shapePressure},
+      mask: {visible: engine.mask.visible, inverted: engine.mask.inverted, empty: engine.mask.tiles.size === 0},
+      editingMask: engine.editingMask,
     };
   }
 
@@ -233,8 +262,13 @@ export class Sketch {
 
   draw() {
     this.frame = 0;
-    const {canvas, view} = this;
-    this.engine.draw(this.context.getCurrentTexture().createView(), canvas.width, canvas.height, view);
+    const {canvas, view, engine} = this;
+    if (this.shape && this.shape.stale) {
+      this.previewShape();
+    }
+    const {visible, inverted} = engine.mask;
+    engine.draw(this.context.getCurrentTexture().createView(), canvas.width, canvas.height, view,
+                {tint: !visible ? 0 : engine.editingMask ? EDITING_TINT : TINT, inverted});
     this.placeCursor();
     this.placeSelection();
     this.placeGuide();
@@ -247,7 +281,7 @@ export class Sketch {
   // placeCursor outlines what the tool would touch.
   placeCursor() {
     const size = this.toolSettings[this.tool].size * this.view.scale * this.cssScale();
-    const shown = this.pointer && !this.exporting && size >= 6;
+    const shown = this.pointer && !this.exporting && !this.shape && size >= 6;
     this.cursor.hidden = !shown;
     if (shown) {
       const x = this.pointer.x * this.cssScale() - size / 2;
@@ -272,13 +306,14 @@ export class Sketch {
   placeGuide() {
     const {view, follower, pointer} = this;
     const pen = follower && follower.at || pointer && view.toWorld(pointer.x, pointer.y);
+    const place = {toScreen: p => this.toScreen(p), scale: view.scale * this.cssScale()};
     this.guideOverlay.draw(this.exporting ? null : this.guides, {
-      toScreen: p => this.toScreen(p),
-      scale: view.scale * this.cssScale(),
+      ...place,
       pen: this.dragged ? null : pen,
       line: follower && follower.line || null,
-      adjust: this.adjustGuide,
+      adjust: this.adjustGuide && !this.shape,
     });
+    this.shapeOverlay.draw(this.shape && this.shape.guides, {...place, pen: null, line: null, adjust: true});
   }
 
   // toScreen turns a world position into CSS pixels.
@@ -290,22 +325,22 @@ export class Sketch {
   // guidePointAt returns the one of grabPoints at a position in canvas pixels, or
   // undefined.
   guidePointAt(x, y) {
-    if (!this.guides.current || !this.adjustGuide || this.exporting || this.busy) {
+    if (!this.canAdjust()) {
       return undefined;
     }
     const scale = this.cssScale();
-    const parts = grabPoints(this.guides, this.view.scale * scale);
+    const parts = grabPoints(this.editing, this.view.scale * scale);
     return parts[handleAt(parts.map(p => this.toScreen(p)), x * scale, y * scale)];
   }
 
   // onPath returns where the adjustable path is, near a position in canvas pixels,
   // or null.  See Guides.onPath.
   onPath(x, y) {
-    if (!this.guides.current || !this.adjustGuide || this.exporting || this.busy) {
+    if (!this.canAdjust()) {
       return null;
     }
     const world = this.view.toWorld(x, y);
-    return this.guides.onPath(world.x, world.y, ON_PATH / this.cssScale() / this.view.scale);
+    return this.editing.onPath(world.x, world.y, ON_PATH / this.cssScale() / this.view.scale);
   }
 
   // Taps on the guide.  startPress returns the tap that this press follows, if it
@@ -348,14 +383,17 @@ export class Sketch {
         this.pointer = x === undefined ? null : {x, y};
         this.placeCursor();
         this.placeGuide();
-        return x !== undefined && !engine.stroke && this.guidePointAt(x, y) !== undefined;
+        return x !== undefined && !this.drawing && this.guidePointAt(x, y) !== undefined;
       },
       grab: (x, y) => {
-        const {guides} = this;
+        if (!this.canAdjust()) {
+          return false;
+        }
+        const guides = this.editing;
         const world = view.toWorld(x, y);
         const last = this.lastTap;
         let target = this.guidePointAt(x, y);
-        if (!target && !(last && last.node === null)) {
+        if (!target && !this.shape && !(last && last.node === null)) {
           return false;
         }
         const double = this.startPress(x, y);
@@ -374,11 +412,14 @@ export class Sketch {
           }
         } else if (!target) {
           const t = double && this.onPath(x, y);
-          if (t === null) {
+          if (t !== null) {
+            guides.insertNode(t);
+            node = guides.selected;
+          } else if (this.shape) {
+            target = {part: 'all', ...world};  // Dragging anywhere else moves the shape.
+          } else {
             return false;
           }
-          guides.insertNode(t);
-          node = guides.selected;
         }
         if (node !== null) {
           guides.selected = node;
@@ -387,42 +428,47 @@ export class Sketch {
         this.press.double = Boolean(double);
         // Keep the point the same distance from the pen, so it doesn't jump.
         this.dragged = {target, before, extending, dx: target.x - world.x, dy: target.y - world.y};
-        this.placeGuide();
+        this.guideMoved();
         return true;
       },
       dragTo: (x, y) => {
-        if (!this.guides.current) {
+        const guides = this.editing;
+        if (!guides.current) {
           return;
         }
         if (!this.movePress(x, y)) {
           return;  // Don't let a tap nudge the point.
         }
-        const {target: {part, index, side}, dx, dy} = this.dragged;
+        const {target, dx, dy} = this.dragged;
+        const {part, index, side} = target;
         const world = view.toWorld(x, y);
         const at = [world.x + dx, world.y + dy];
         if (part === 'point') {
-          this.guides.movePoint(index, ...at);
+          guides.movePoint(index, ...at);
         } else if (part === 'control') {
-          this.guides.moveControl(index, side, ...at);
+          guides.moveControl(index, side, ...at);
+        } else if (part === 'all') {
+          guides.moveBy(world.x - target.x, world.y - target.y);
+          Object.assign(target, world);
         } else {
-          this.guides.pointUpAt(...at);
+          guides.pointUpAt(...at);
         }
-        this.placeGuide();
+        this.guideMoved();
       },
       drop: () => {
         const {before, target, extending} = this.dragged;
         const {moved, double} = this.press;
         this.dragged = null;
         if (extending && !moved) {
-          this.guides.restore(before);  // Nothing was dragged out.
+          this.editing.restore(before);  // Nothing was dragged out.
         }
-        if (!moved && !double && target.part === 'point' && this.guides.active === 'bezier') {
-          this.endTap(target.index);
+        if (!moved && !double && this.editing.active === 'bezier' && (target.part === 'point' || target.part === 'all')) {
+          this.endTap(target.part === 'point' ? target.index : null);
         }
         if (this.recordGuide(before)) {
           this.changed();
         } else {
-          this.redraw();
+          this.guideMoved();
           this.emit();  // The selection may have changed.
         }
       },
@@ -432,15 +478,15 @@ export class Sketch {
           dragStart = {};
           return;
         }
-        if (this.busy) {
+        if (this.busy || this.shape || !this.canDraw()) {
           return;
         }
-        if (!engine.activeLayer.visible) {
-          this.say('The selected layer is hidden. Show it to draw on it.');
+        this.drawing = true;
+        if (this.tool === 'fill' && !eraser) {
+          this.fillAt = {};
           return;
         }
-        const tool = eraser ? 'eraser' : this.tool;
-        engine.beginStroke(makeBrush(tool, {...this.toolSettings[tool], color: this.color}));
+        engine.beginStroke(this.brush(eraser ? 'eraser' : this.tool));
         this.follower = this.guides.follow(PICK_LINE_AFTER / this.cssScale() / view.scale);
       },
       extendStroke: (x, y, pressure, tiltX, tiltY) => {
@@ -456,7 +502,11 @@ export class Sketch {
             height: Math.round(Math.abs(world.y - dragStart.y)),
           }};
           this.redraw();
-        } else if (engine.stroke) {
+        } else if (this.fillAt) {
+          if (this.fillAt.x === undefined) {
+            this.fillAt = world;
+          }
+        } else if (this.drawing) {
           // Tapping the path leaves no mark, since it may become a double tap.
           if (engine.stroke.path.last === null && !this.held && !(this.follower && this.follower.at) &&
               this.onPath(x, y) !== null) {
@@ -485,17 +535,24 @@ export class Sketch {
           }
           this.redraw();
           this.emit();
+        } else if (this.fillAt) {
+          const {x, y} = this.fillAt;
+          this.fillAt = null;
+          this.drawing = false;
+          this.fill(x, y);
         } else if (this.held) {
           this.held = null;
+          this.drawing = false;
           this.follower = null;
           engine.cancelStroke();
           this.endTap(null);
           this.redraw();
-        } else if (engine.stroke) {
+        } else if (this.drawing) {
           if (this.follower) {
             this.follower.finish().forEach(sample => engine.extendStroke(...sample));
             this.follower = null;
           }
+          this.drawing = false;
           if (engine.endStroke()) {
             this.changed();
           }
@@ -506,7 +563,11 @@ export class Sketch {
         dragStart = null;
         this.held = null;
         this.follower = null;
-        engine.cancelStroke();
+        this.fillAt = null;
+        if (this.drawing) {
+          this.drawing = false;
+          engine.cancelStroke();
+        }
         this.redraw();
       },
       panBy: (dx, dy) => {
@@ -527,7 +588,7 @@ export class Sketch {
 
   zoomTo(scale, x = this.canvas.width / 2, y = this.canvas.height / 2) {
     // The stroke's mask is only kept up to date for one scale.
-    if (!this.engine.stroke) {
+    if (!this.drawing) {
       this.view.zoomTo(scale, x, y);
       this.redraw();
       this.emit();
@@ -544,27 +605,147 @@ export class Sketch {
 
   // Tools.
 
-  setTool(tool) {
-    this.tool = tool;
+  brush(tool) {
+    return makeBrush(tool, {...this.toolSettings[tool], color: this.color});
+  }
+
+  // canDraw returns whether strokes would show, and tells the user why if not.
+  canDraw() {
+    const {engine} = this;
+    if (!engine.target.visible) {
+      this.say(engine.editingMask ? 'The mask is off. Turn it on to change it.' :
+          'The selected layer is hidden. Show it to draw on it.');
+    }
+    return engine.target.visible;
+  }
+
+  // toolChanged shows the effect of a different tool, color or size.
+  toolChanged() {
+    if (this.shape) {
+      this.shape.stale = true;
+    }
     this.redraw();
     this.emit();
+  }
+
+  setTool(tool) {
+    if (this.shape && tool === 'fill') {
+      return;  // Shapes need a brush.
+    }
+    this.tool = tool;
+    this.toolChanged();
   }
 
   setColor(color) {
     this.color = color;
-    this.emit();
+    this.toolChanged();
   }
 
   setSize(size) {
     const {minSize, maxSize} = TOOLS[this.tool];
-    this.toolSettings[this.tool].size = Math.min(maxSize, Math.max(minSize, size));
-    this.redraw();
-    this.emit();
+    if (minSize !== undefined) {
+      this.toolSettings[this.tool].size = Math.min(maxSize, Math.max(minSize, size));
+      this.toolChanged();
+    }
   }
 
   setOpacity(opacity) {
     this.toolSettings[this.tool].opacity = opacity;
+    this.toolChanged();
+  }
+
+  fill(x, y) {
+    return this.whileBusy('Filling…', async () => {
+      const {opacity} = this.toolSettings.fill;
+      if (await fill(this.engine, x, y, parseColor(this.color), opacity)) {
+        this.changed();
+      }
+    });
+  }
+
+  // Shapes.
+
+  // startShape places a shape in the middle of the view: a kind of box, or a
+  // 'bezier'.  It replaces any shape that is being placed.
+  startShape(kind) {
+    if (this.busy || this.drawing || this.dragged || this.exporting) {
+      return;
+    }
+    if (this.tool === 'fill') {
+      this.tool = 'pencil';
+    }
+    const guides = new Guides();
+    guides.use(kind, this.visibleArea());
+    this.shape = {guides, history: new History(() => {}, 0), stale: true};
+    this.lastTap = null;
+    this.redraw();
     this.emit();
+  }
+
+  previewShape() {
+    this.shape.stale = false;
+    this.engine.beginStroke(this.brush(this.tool));
+    this.engine.strokeAlong(this.shape.guides.outline(), this.shapePressure);
+  }
+
+  setShapePressure(pressure) {
+    this.shapePressure = pressure;
+    this.toolChanged();
+  }
+
+  // applyShape draws the shape for good.
+  applyShape() {
+    if (!this.shape || this.busy || this.dragged || !this.canDraw()) {
+      return;
+    }
+    this.previewShape();
+    this.shape = null;
+    this.lastTap = null;
+    if (this.engine.endStroke()) {
+      this.changed();
+    }
+    this.redraw();
+    this.emit();
+  }
+
+  cancelShape() {
+    if (this.shape && !this.dragged) {
+      this.shape = null;
+      this.lastTap = null;
+      this.engine.cancelStroke();
+      this.redraw();
+      this.emit();
+    }
+  }
+
+  // Only for boxes.
+  toggleEqual() {
+    this.editGuide(guides => guides.toggleEqual());
+  }
+
+  // Only for paths.
+  toggleClosed() {
+    this.editGuide(guides => guides.toggleClosed());
+  }
+
+  // The mask.
+
+  // editMask chooses whether to draw on the mask, or on the selected layer.
+  editMask(editing) {
+    this.edit(() => {
+      this.engine.editingMask = editing;
+    });
+  }
+
+  updateMask(changes) {
+    this.edit(() => {
+      this.engine.updateLayer(this.engine.mask, changes);
+      this.engine.finishUpdate();
+    });
+  }
+
+  clearMask() {
+    this.edit(() => this.engine.clearMask());
   }
 
   // Guides.
@@ -583,27 +764,42 @@ export class Sketch {
     });
   }
 
-  // editGuide makes an undoable change to where the current guide is.
-  editGuide(fn) {
-    this.edit(() => {
-      const before = this.guides.shape();
-      fn(this.guides);
-      return this.recordGuide(before);
-    });
+  // guideMoved shows a change to what is being adjusted.
+  guideMoved() {
+    if (this.shape) {
+      this.shape.stale = true;
+      this.redraw();
+    } else {
+      this.placeGuide();
+    }
   }
 
-  // recordGuide makes changes to the guide since before undoable, and returns
-  // whether there were any.
+  // editGuide makes an undoable change to the shape being placed, or else to where
+  // the current guide is.
+  editGuide(fn) {
+    this.edit(() => {
+      const before = this.editing.shape();
+      fn(this.editing);
+      return this.recordGuide(before);
+    });
+    this.guideMoved();
+    this.emit();
+  }
+
+  // recordGuide makes changes since before undoable, and returns whether they
+  // changed the sketch.  A shape isn't part of it until it is applied.
   recordGuide(before) {
-    if (!this.guides.current) {
+    const guides = this.editing;
+    if (!guides.current) {
       return false;
     }
-    const after = this.guides.shape();
+    const after = guides.shape();
     if (JSON.stringify(after) === JSON.stringify(before)) {
       return false;
     }
-    this.engine.history.push({kind: 'other', before, after, restore: shape => this.guides.restore(shape)});
-    return true;
+    const history = this.shape ? this.shape.history : this.engine.history;
+    history.push({kind: 'other', before, after, restore: shape => guides.restore(shape)});
+    return !this.shape;
   }
 
   centerGuide() {
@@ -613,7 +809,7 @@ export class Sketch {
   // These are only for paths.
 
   removePoint() {
-    if (this.guides.canRemove()) {
+    if (this.editing.canRemove()) {
       this.editGuide(guides => guides.removeNode());
     }
   }
@@ -641,7 +837,7 @@ export class Sketch {
   // Editing.  None of this works during a stroke, or while a file is opening.
 
   edit(fn) {
-    if (this.busy || this.engine.stroke || this.dragged) {
+    if (this.busy || this.drawing || this.dragged) {
       return;
     }
     this.lastTap = null;  // The guide may be about to change.
@@ -651,11 +847,20 @@ export class Sketch {
   }
 
   undo() {
-    this.edit(() => this.engine.undo());
+    this.edit(() => this.shape ? this.undoShape(this.shape.history.undo(), 'before') : this.engine.undo());
   }
 
   redo() {
-    this.edit(() => this.engine.redo());
+    this.edit(() => this.shape ? this.undoShape(this.shape.history.redo(), 'after') : this.engine.redo());
+  }
+
+  undoShape(entry, side) {
+    if (entry) {
+      entry.restore(entry[side]);
+      this.guideMoved();
+      this.emit();
+    }
+    return false;  // The sketch itself is the same.
   }
 
   addLayer() {
@@ -677,6 +882,7 @@ export class Sketch {
 
   selectLayer(id) {
     this.edit(() => {
+      this.engine.editingMask = false;
       this.engine.activeLayer = this.engine.layers.find(layer => layer.id === id);
     });
   }
@@ -700,7 +906,7 @@ export class Sketch {
 
   // whileBusy runs fn with drawing turned off, and shows any error it throws.
   async whileBusy(what, fn) {
-    if (this.busy || this.engine.stroke) {
+    if (this.busy || this.drawing) {
       return;
     }
     this.busy = what;
@@ -721,7 +927,7 @@ export class Sketch {
   }
 
   newSketch() {
-    if (this.busy || this.engine.stroke || !this.confirmDiscard()) {
+    if (this.busy || this.drawing || !this.confirmDiscard()) {
       return;
     }
     const layer = newLayer('Layer 1');
@@ -737,6 +943,7 @@ export class Sketch {
   replaced(target) {
     this.saveTarget = target;
     this.exporting = null;
+    this.shape = null;
     this.message = '';
     this.autosave.enable();
     this.autosave.changed();
@@ -780,7 +987,9 @@ export class Sketch {
   }
 
   startExport() {
-    if (!this.engine.stroke) {
+    if (this.shape) {
+      this.say('Apply or cancel the shape before exporting.');
+    } else if (!this.drawing) {
       this.exporting = {rect: null};
       this.message = '';
       this.redraw();

@@ -33,13 +33,26 @@ const Slider = ({label, text, value, min, max, log, onChange, onDone}) => {
 
 const percent = n => (n < 0.1 ? (n * 100).toFixed(1) : Math.round(n * 100)) + '%';
 
+// The shapes that can be drawn, by kind, with a sign and a key for each.
+const SHAPES = {
+  rectangle: {name: 'Rectangle', sign: '▭', key: 'r'},
+  ellipse: {name: 'Ellipse', sign: '◯', key: 'o'},
+  bezier: {name: 'Curve', sign: '∿', key: 'c'},
+};
+
 const ToolPanel = ({state, sketch}) => {
   const tool = TOOLS[state.tool];
   return e('section', {className: 'panel tools', 'aria-label': 'Tools'},
            Object.entries(TOOLS).map(([id, {name, key}]) =>
              e(Button, {key: id, label: `${name} (${key.toUpperCase()})`, pressed: state.tool === id,
-                        onClick: () => sketch.setTool(id)}, name)),
-           e(Slider, {label: 'Size', text: String(Math.round(state.size)), value: state.size,
+                        disabled: Boolean(state.shape) && id === 'fill', onClick: () => sketch.setTool(id)}, name)),
+           e('div', {className: 'pair shapes', role: 'group', 'aria-label': 'Shapes'},
+             Object.entries(SHAPES).map(([kind, {name, sign, key}]) =>
+               e(Button, {key: kind, label: `${name} (${key.toUpperCase()})`,
+                          pressed: Boolean(state.shape) && state.shape.kind === kind,
+                          onClick: () => sketch.startShape(kind)}, sign))),
+           state.size === undefined ? null :
+             e(Slider, {label: 'Size', text: String(Math.round(state.size)), value: state.size,
                       min: tool.minSize, max: tool.maxSize, log: true, onChange: size => sketch.setSize(size)}),
            state.opacity === undefined ? null : e(React.Fragment, {},
              e(Slider, {label: 'Opacity', text: percent(state.opacity), value: state.opacity, min: 0.05, max: 1,
@@ -53,6 +66,24 @@ const ToolPanel = ({state, sketch}) => {
            e('div', {className: 'pair'},
              e(Button, {label: 'Undo (Ctrl+Z)', disabled: !state.canUndo, onClick: () => sketch.undo()}, 'Undo'),
              e(Button, {label: 'Redo (Ctrl+Shift+Z)', disabled: !state.canRedo, onClick: () => sketch.redo()}, 'Redo')));
+};
+
+const ShapePanel = ({state, sketch}) => {
+  const {kind, closed, equal, pressure} = state.shape;
+  return e('section', {className: 'panel bottom', 'aria-label': 'Shape'},
+           e('div', {className: 'pair'},
+             kind === 'bezier' ? e(React.Fragment, {},
+               e(Button, {label: 'Join the ends of the curve', pressed: closed,
+                          onClick: () => sketch.toggleClosed()}, 'Closed'),
+               e(Button, {label: 'Remove the selected point (Delete)', disabled: !state.canRemovePoint,
+                          onClick: () => sketch.removePoint()}, 'Remove point')) :
+               e(Button, {label: 'Keep the sides equal', pressed: equal, onClick: () => sketch.toggleEqual()},
+                 kind === 'ellipse' ? 'Circle' : 'Square')),
+           e(Slider, {label: 'Pen pressure', text: percent(pressure), value: pressure, min: 0.05, max: 1,
+                      onChange: n => sketch.setShapePressure(n)}),
+           e('div', {className: 'pair'},
+             e(Button, {label: 'Cancel (Esc)', onClick: () => sketch.cancelShape()}, '✕ Cancel'),
+             e(Button, {label: 'Draw the shape (Enter)', onClick: () => sketch.applyShape()}, '✓ Apply')));
 };
 
 const LayerRow = ({layer, active, sketch}) => {
@@ -87,9 +118,29 @@ const LayerRow = ({layer, active, sketch}) => {
 const LayerPanel = ({state, sketch}) => {
   const index = state.layers.findIndex(layer => layer.id === state.activeLayer);
   const active = state.layers[index];
+  const {mask, editingMask} = state;
   return e('section', {className: 'panel layers', 'aria-label': 'Layers'},
-           e('ul', {}, state.layers.slice().reverse().map(layer =>
-             e(LayerRow, {key: layer.id, layer, active: layer === active, sketch}))),
+           e('ul', {},
+             e('li', {className: 'mask'},
+               e('input', {type: 'checkbox', checked: mask.visible, 'aria-label': 'Use the mask', title: 'Use the mask',
+                           onChange: ev => sketch.updateMask({visible: ev.target.checked}), onPointerUp: dropFocus}),
+               e(Button, {label: 'Draw on the mask, to protect parts of the layers (M)', pressed: editingMask,
+                          onClick: () => sketch.editMask(!editingMask)}, 'Mask')),
+             state.layers.slice().reverse().map(layer =>
+             e(LayerRow, {key: layer.id, layer, active: layer === active && !editingMask, sketch}))),
+           editingMask ? e(MaskOptions, {mask, sketch}) : e(LayerOptions, {state, active, index, sketch}));
+};
+
+const MaskOptions = ({mask, sketch}) =>
+  e(React.Fragment, {},
+    e('p', {className: 'status'}, 'Draw to protect, erase to uncover. Only untinted parts of the layers can change.'),
+    e('div', {className: 'pair'},
+      e(Button, {label: 'Protect the rest instead', pressed: mask.inverted,
+                 onClick: () => sketch.updateMask({inverted: !mask.inverted})}, 'Invert'),
+      e(Button, {label: 'Clear the mask', disabled: mask.empty, onClick: () => sketch.clearMask()}, 'Clear')));
+
+const LayerOptions = ({state, active, index, sketch}) => {
+  return e(React.Fragment, {},
            e(Slider, {label: 'Layer opacity', text: percent(active.opacity), value: active.opacity, min: 0, max: 1,
                       onChange: opacity => sketch.updateLayer(active.id, {opacity}, true),
                       onDone: () => sketch.finishUpdate()}),
@@ -175,7 +226,7 @@ const ExportPanel = ({state, sketch}) => {
   const [quality, setQuality] = React.useState(0.92);
   const {rect} = state.exporting;
   const size = rect && exportSize(rect, scale);
-  return e('section', {className: 'panel export', 'aria-label': 'Export'},
+  return e('section', {className: 'panel bottom', 'aria-label': 'Export'},
            e('p', {}, !rect ? 'Drag across the area to export.' :
              size.error || `${size.width} × ${size.height} pixels`),
            e('label', {}, 'Scale ',
@@ -208,6 +259,11 @@ function shortcut(ev, sketch) {
     sketch.setTool(tool);
     return true;
   }
+  const shape = Object.keys(SHAPES).find(kind => SHAPES[kind].key === key);
+  if (shape) {
+    sketch.startShape(shape);
+    return true;
+  }
   const {size} = sketch.toolSettings[sketch.tool];
   switch (key) {
   case '[': sketch.setSize(size / 1.2); return true;
@@ -218,7 +274,18 @@ function shortcut(ev, sketch) {
   case 's': sketch.toggleSnap(); return true;
   case 'g': sketch.toggleAdjustGuide(); return true;
   case 'delete': case 'backspace': sketch.removePoint(); return true;
+  case 'm': sketch.editMask(!sketch.engine.editingMask); return true;
+  case 'enter':
+    if (sketch.shape && ev.target === document.body) {
+      sketch.applyShape();
+      return true;
+    }
+    return false;
   case 'escape':
+    if (sketch.shape) {
+      sketch.cancelShape();
+      return true;
+    }
     if (sketch.exporting) {
       sketch.cancelExport();
       return true;
@@ -232,6 +299,7 @@ const App = () => {
   const cursorRef = React.useRef(null);
   const selectionRef = React.useRef(null);
   const guideRef = React.useRef(null);
+  const shapeRef = React.useRef(null);
   const [sketch, setSketch] = React.useState(null);
   const [state, setState] = React.useState(null);
   const [error, setError] = React.useState('');
@@ -241,7 +309,7 @@ const App = () => {
     let running = null;
     let unmounted = false;
     Sketch.start(canvasRef.current, cursorRef.current, selectionRef.current, guideRef.current,
-                 setState).then(started => {
+                 shapeRef.current, setState).then(started => {
       if (unmounted) {
         started.stop();
         return;
@@ -279,14 +347,16 @@ const App = () => {
   return e(React.Fragment, {},
            e('canvas', {ref: canvasRef, className: 'sketch-canvas'}),
            e('svg', {ref: guideRef, className: 'guide-layer', 'aria-hidden': true}),
+           e('svg', {ref: shapeRef, className: 'guide-layer shape', 'aria-hidden': true}),
            e('div', {ref: selectionRef, className: 'selection', hidden: true}),
            e('div', {ref: cursorRef, className: 'brush-cursor', hidden: true}),
            ready ? e('div', {inert: state.busy ? '' : undefined},
                      e(ToolPanel, props), e(LayerPanel, props),
+                     state.shape ? e(ShapePanel, props) : null,
                      state.exporting ? e(ExportPanel, props) : e(Menu, {open: menuOpen, setOpen: setMenuOpen, ...props})) :
              null,
            e('div', {className: 'messages', role: 'status'},
-             state && state.busy ? e('p', {}, state.busy) : null,
+             state && state.busy ? e('p', {className: 'busy'}, state.busy) : null,
              ready && state.message ? e('p', {}, state.message, ' ',
                e(Button, {label: 'Dismiss', onClick: () => sketch.say('')}, 'OK')) : null),
            fatal ? e('div', {className: 'notice'},

@@ -35,7 +35,8 @@ const SHAPES = {
   },
 };
 
-const FLOATS_PER_PLACED_TILE = 5;
+const FLOATS_PER_PLACED_TILE = 6;
+const FLOATS_PER_TINT = 8;
 
 // The sheet is drawn at the nearest level, so it can be this much larger than
 // the screen.
@@ -101,7 +102,7 @@ export class Engine {
       primitive: {topology: 'triangle-strip'},
     });
 
-    const names = ['line', 'spray', 'merge', 'shrinkTile', 'shrinkMask', 'composite', 'present', 'presentRGBA'];
+    const names = ['line', 'spray', 'merge', 'shrinkTile', 'shrinkMask', 'composite', 'tint', 'present', 'presentRGBA'];
     const built = await Promise.all([
       marks('line', segments, SHAPES.line.floats, [3, 3, 1], strongest),
       marks('spray', dabs, SHAPES.spray.floats, [2, 2, 2], buildUp),
@@ -111,8 +112,16 @@ export class Engine {
       device.createRenderPipelineAsync({
         label: 'composite',
         layout: 'auto',
-        vertex: {module: tiles, entryPoint: 'place_tile', buffers: instances(FLOATS_PER_PLACED_TILE, [2, 2, 1])},
+        vertex: {module: tiles, entryPoint: 'place_tile', buffers: instances(FLOATS_PER_PLACED_TILE, [2, 3, 1])},
         fragment: {module: tiles, entryPoint: 'composite',
+                   targets: [{format: 'rgba8unorm', blend: {color: over, alpha: over}}]},
+        primitive: {topology: 'triangle-strip'},
+      }),
+      device.createRenderPipelineAsync({
+        label: 'tint',
+        layout: 'auto',
+        vertex: {module: tiles, entryPoint: 'place_tint', buffers: instances(FLOATS_PER_TINT, [2, 2, 2, 2])},
+        fragment: {module: tiles, entryPoint: 'tint',
                    targets: [{format: 'rgba8unorm', blend: {color: over, alpha: over}}]},
         primitive: {topology: 'triangle-strip'},
       }),
@@ -132,6 +141,9 @@ export class Engine {
     // added, removed or moved.
     this.layers = [newLayer('Layer 1')];
     this.activeLayer = this.layers[0];
+    this.mask = newMask();
+    this.editingMask = false;  // Whether strokes change the mask, not a layer.
+    this.solids = new Map();   // {slot, uses} shared by the solid tiles of a color.
     this.stroke = null;
     this.history = new History(tile => this.releaseTile(tile), MAX_UNDO_TILES);
     this.openChange = null;  // The history entry that updateLayer can add to.
@@ -147,9 +159,22 @@ export class Engine {
     this.screenUniform = uniform(16);
     this.markBuffer = new VertexBuffer(device);
     this.placedTileBuffer = new VertexBuffer(device);
+    this.tintBuffer = new VertexBuffer(device);
     this.sampler = device.createSampler({magFilter: 'linear', minFilter: 'linear'});
     this.sheet = null;
-    this.compositeBindGroups = new Map();
+    this.bindGroups = new Map();
+  }
+
+  // target is the layer that strokes change, which may be the mask.
+  get target() {
+    return this.editingMask ? this.mask : this.activeLayer;
+  }
+
+  // protection returns what the mask does to strokes: 0 for nothing, 1 to protect
+  // what it covers, or 2 to protect everything else.
+  protection() {
+    const {visible, inverted, tiles} = this.mask;
+    return this.editingMask || !visible ? 0 : inverted ? 2 : tiles.size > 0 ? 1 : 0;
   }
 
   // Strokes.  Positions are in world coordinates.
@@ -163,13 +188,23 @@ export class Engine {
       pending: [],       // Marks not yet drawn into the mask.
       masks: new Map(),  // {x, y, slot, shrunkTo}, by tileKey.
     };
-    this.device.queue.writeBuffer(this.strokeUniform, 0, 
-                                  new Float32Array([...brush.color, brush.opacity, brush.erase ? 1 : 0, 0, 0, 0]));
+  }
+
+  writeStrokeUniform() {
+    const {brush} = this.stroke;
+    this.device.queue.writeBuffer(this.strokeUniform, 0, new Float32Array(
+        [...brush.color, brush.opacity, brush.erase ? 1 : 0, this.protection(), 0, 0]));
   }
 
   // extendStroke continues the stroke.  See StrokePath for the meaning of tilt.
   extendStroke(x, y, pressure, tiltX = 0, tiltY = 0) {
     this.addSegments(this.stroke.path.add(x, y, pressure, tiltX, tiltY));
+  }
+
+  // strokeAlong adds straight lines through points, with exact corners.
+  strokeAlong(points, pressure) {
+    const ends = points.map(({x, y}) => ({x, y, p: pressure, tiltX: 0, tiltY: 0}));
+    this.addSegments(ends.slice(1).map((b, i) => ({a: ends[i], b})));
   }
 
   addSegments(segments) {
@@ -182,27 +217,32 @@ export class Engine {
   }
 
   endStroke() {
-    const {stroke, activeLayer} = this;
+    const {stroke, target} = this;
     this.addSegments(stroke.path.finish());
 
     const encoder = this.device.createCommandEncoder();
+    this.writeStrokeUniform();
     this.drawPendingMarks(encoder);
-    // Erasing where there is nothing does nothing.
-    const masks = Array.from(stroke.masks).filter(([key]) => !stroke.brush.erase || activeLayer.tiles.has(key));
+    // Erasing where there is nothing does nothing, nor does drawing where
+    // everything is protected.
+    const masks = Array.from(stroke.masks).filter(([key]) =>
+      (!stroke.brush.erase || target.tiles.has(key)) && (this.protection() !== 2 || this.mask.tiles.has(key)));
     const changes = [];
     const queries = stroke.brush.erase && masks.length > 0 ?
         this.device.createQuerySet({type: 'occlusion', count: Math.min(MAX_QUERIES, masks.length)}) : null;
     for (const [key, mask] of masks) {
-      const old = activeLayer.tiles.get(key) || null;
+      const old = target.tiles.get(key) || null;
+      const protection = this.mask.tiles.get(key);
       const slot = this.tilePool.alloc();
       this.fullscreenPass(encoder, this.pipelines.merge, this.tilePool.view(slot, 0), [
         {binding: 0, resource: {buffer: this.strokeUniform}},
         {binding: 1, resource: this.tilePool.view(old ? old.slot : this.tilePool.blank, 0)},
         {binding: 2, resource: this.maskPool.view(mask.slot, 0)},
+        {binding: 9, resource: this.tilePool.view(protection ? protection.slot : this.tilePool.blank, 0)},
       ], queries && changes.length < queries.count ? {queries, index: changes.length} : null);
       this.shrink(encoder, this.pipelines.shrinkTile, this.tilePool, slot, 1, LEVELS - 1);
       const tile = newTile(mask.x, mask.y, slot);
-      activeLayer.tiles.set(key, tile);
+      target.tiles.set(key, tile);
       changes.push({key, before: old, after: tile});
     }
     const visibleCounts = queries ? this.resolveQueries(encoder, queries) : null;
@@ -211,10 +251,10 @@ export class Engine {
     if (changes.length === 0) {
       return false;
     }
-    this.history.push({kind: 'tiles', layer: activeLayer, changes});
+    this.history.push({kind: 'tiles', layer: target, changes});
     if (visibleCounts) {
       const tiles = changes.slice(0, queries.count).map(change => change.after);
-      this.dropEmptyTiles(activeLayer, tiles, visibleCounts, queries);
+      this.dropEmptyTiles(target, tiles, visibleCounts, queries);
     }
     return true;
   }
@@ -384,7 +424,9 @@ export class Engine {
       }
     }
     // Show where the change happened.
-    this.activeLayer = entry.layer;
+    if (entry.layer !== this.mask) {
+      this.activeLayer = entry.layer;
+    }
     return true;
   }
 
@@ -449,12 +491,14 @@ export class Engine {
 
   // replaceSketch discards everything, including the undo history, and shows
   // layers instead.
-  replaceSketch(layers, activeLayer) {
+  replaceSketch(layers, activeLayer, mask = newMask()) {
     this.cancelStroke();
     this.history.clear();
-    this.discardLayers(this.layers);
+    this.discardLayers([...this.layers, this.mask]);
     this.layers = layers;
     this.activeLayer = activeLayer;
+    this.mask = mask;
+    this.editingMask = false;
   }
 
   discardLayers(layers) {
@@ -467,13 +511,67 @@ export class Engine {
 
   // Tiles.
 
+  // replaceTiles puts new tiles, or null to remove them, into a layer as one
+  // undoable change.  replacements is a list of [key, tile].  It returns whether
+  // anything changed.
+  replaceTiles(layer, replacements) {
+    const changes = replacements
+        .map(([key, after]) => ({key, before: layer.tiles.get(key) || null, after}))
+        .filter(({before, after}) => before || after);
+    if (changes.length === 0) {
+      return false;
+    }
+    const entry = {kind: 'tiles', layer, changes};
+    this.apply(entry, 'after');
+    this.history.push(entry);
+    return true;
+  }
+
+  clearMask() {
+    return this.replaceTiles(this.mask, Array.from(this.mask.tiles.keys(), key => [key, null]));
+  }
+
   releaseTile(tile) {
     tile.released = true;
     if (this.holds > 0) {
       this.heldTiles.push(tile);
     } else {
-      this.tilePool.release(tile.slot);
+      this.freeTile(tile);
     }
+  }
+
+  freeTile({slot, color}) {
+    if (color) {
+      const shared = this.solids.get(color.join());
+      shared.uses--;
+      if (shared.uses > 0) {
+        return;
+      }
+      this.solids.delete(color.join());
+    }
+    this.tilePool.release(slot);
+  }
+
+  // solidTile makes a tile that is all one color, given as four numbers from 0 to
+  // 255, premultiplied by alpha.  These take hardly any memory, since all tiles of
+  // the same color share a slot.
+  solidTile(x, y, color, id) {
+    const key = color.join();
+    if (!this.solids.has(key)) {
+      const slot = this.tilePool.alloc();
+      const [r, g, b, a] = color.map(n => n / 255);
+      const encoder = this.device.createCommandEncoder();
+      for (let level = 0; level < LEVELS; level++) {
+        encoder.beginRenderPass({colorAttachments: [
+          {view: this.tilePool.view(slot, level), clearValue: {r, g, b, a}, loadOp: 'clear', storeOp: 'store'},
+        ]}).end();
+      }
+      this.device.queue.submit([encoder.finish()]);
+      this.solids.set(key, {slot, uses: 0});
+    }
+    const shared = this.solids.get(key);
+    shared.uses++;
+    return newTile(x, y, shared.slot, id, color);
   }
 
   // holdTiles keeps the pixels of all current tiles readable while fn runs, even
@@ -485,19 +583,21 @@ export class Engine {
     } finally {
       this.holds--;
       if (this.holds === 0) {
-        for (const tile of this.heldTiles) {
-          this.tilePool.release(tile.slot);
-        }
+        this.heldTiles.forEach(tile => this.freeTile(tile));
         this.heldTiles = [];
       }
     }
   }
 
   // createTiles makes tiles from a list of {x, y, pixels, id}, with pixels as
-  // from readTiles.  id is optional.
+  // from readTiles.  Solid tiles have color, as for solidTile, instead of pixels.
+  // id is optional.
   createTiles(sources) {
     const encoder = this.device.createCommandEncoder();
-    const tiles = sources.map(({x, y, pixels, id}) => {
+    const tiles = sources.map(({x, y, pixels, color, id}) => {
+      if (color) {
+        return this.solidTile(x, y, color, id);
+      }
       const slot = this.tilePool.alloc();
       this.device.queue.writeTexture({texture: slot.page.texture, origin: [0, 0, slot.layer]},
                                      pixels, {bytesPerRow: TILE_SIZE * 4}, [TILE_SIZE, TILE_SIZE]);
@@ -511,13 +611,16 @@ export class Engine {
   // Display.
 
   // draw shows the part of the sketch seen through view on target, a texture
-  // view of width by height pixels.
-  draw(target, width, height, view, present = this.pipelines.present) {
+  // view of width by height pixels.  tint shows the mask, if set, with that
+  // strength from 0 to 1.  inverted says whether to tint what it doesn't cover.
+  draw(target, width, height, view,
+       {present = this.pipelines.present, layers = this.layers, tint = 0, inverted = false} = {}) {
     const encoder = this.device.createCommandEncoder();
     const level = Math.min(LEVELS - 1, Math.max(0, Math.round(-Math.log2(view.scale))));
     const reduction = 2 ** level;
 
     if (this.stroke) {
+      this.writeStrokeUniform();
       this.drawPendingMarks(encoder);
       for (const mask of this.stroke.masks.values()) {
         if (mask.shrunkTo < level) {
@@ -546,7 +649,7 @@ export class Engine {
 
     const range = tileRange(sheetX * reduction, sheetY * reduction,
                             (sheetX + usedWidth) * reduction, (sheetY + usedHeight) * reduction);
-    const batches = this.batchTiles(range, tileSize, sheetX, sheetY);
+    const batches = this.batchTiles(layers, range, tileSize, sheetX, sheetY);
     const buffer = this.placedTileBuffer.fill(batches.flatMap(batch => batch.numbers));
 
     const pass = encoder.beginRenderPass({colorAttachments: [
@@ -556,11 +659,23 @@ export class Engine {
     pass.setScissorRect(0, 0, usedWidth, usedHeight);
     pass.setVertexBuffer(0, buffer);
     let first = 0;
-    for (const {tilePage, maskPage, numbers} of batches) {
+    for (const {tilePage, maskPage, protectionPage, numbers} of batches) {
       const count = numbers.length / FLOATS_PER_PLACED_TILE;
-      pass.setBindGroup(0, this.compositeBindGroup(tilePage, maskPage));
+      pass.setBindGroup(0, this.bindGroup('composite', tilePage, maskPage, protectionPage));
       pass.draw(4, count, 0, first);
       first += count;
+    }
+    const tints = tint > 0 ? this.batchTints(range, tileSize, sheetX, sheetY, tint, inverted) : [];
+    if (tints.length > 0) {
+      pass.setPipeline(this.pipelines.tint);
+      pass.setVertexBuffer(0, this.tintBuffer.fill(tints.flatMap(batch => batch.numbers)));
+      first = 0;
+      for (const {tilePage, maskPage, numbers} of tints) {
+        const count = numbers.length / FLOATS_PER_TINT;
+        pass.setBindGroup(0, this.bindGroup('tint', tilePage, maskPage));
+        pass.draw(4, count, 0, first);
+        first += count;
+      }
     }
     pass.end();
 
@@ -592,21 +707,26 @@ export class Engine {
   // batchTiles lists the tiles to draw, from the bottom layer up, grouped by the
   // pages they live in.  Tiles within a layer never overlap, so they can be
   // drawn in any order.
-  batchTiles(range, tileSize, sheetX, sheetY) {
+  batchTiles(layers, range, tileSize, sheetX, sheetY) {
     const batches = [];
-    for (const layer of this.layers) {
+    for (const layer of layers) {
       if (!layer.visible) {
         continue;
       }
-      const masks = this.stroke && layer === this.activeLayer ? this.stroke.masks : new Map();
+      const masks = this.stroke && layer === this.target ? this.stroke.masks : new Map();
       const byPages = new Map();
       const add = (x, y, tileSlot, maskSlot) => {
-        const pages = tileSlot.page.index + ',' + maskSlot.page.index;
-        if (!byPages.has(pages)) {
-          byPages.set(pages, {tilePage: tileSlot.page, maskPage: maskSlot.page, numbers: []});
+        // The sketch's mask only matters where there is a stroke.
+        const protection = maskSlot !== this.maskPool.blank && this.mask.tiles.get(tileKey(x, y));
+        const protectionSlot = protection ? protection.slot : this.tilePool.blank;
+        const pages = [tileSlot, maskSlot, protectionSlot].map(slot => slot.page);
+        const key = pages.map(page => page.index).join();
+        if (!byPages.has(key)) {
+          const [tilePage, maskPage, protectionPage] = pages;
+          byPages.set(key, {tilePage, maskPage, protectionPage, numbers: []});
         }
-        byPages.get(pages).numbers.push(x * tileSize - sheetX, y * tileSize - sheetY,
-                                        tileSlot.layer, maskSlot.layer, layer.opacity);
+        byPages.get(key).numbers.push(x * tileSize - sheetX, y * tileSize - sheetY,
+                                      tileSlot.layer, maskSlot.layer, protectionSlot.layer, layer.opacity);
       };
       for (const {x, y} of tilesInRange(layer.tiles, range)) {
         const key = tileKey(x, y);
@@ -623,20 +743,65 @@ export class Engine {
     return batches;
   }
 
-  compositeBindGroup(tilePage, maskPage) {
-    const key = tilePage.index + ',' + maskPage.index;
-    if (!this.compositeBindGroups.has(key)) {
-      this.compositeBindGroups.set(key, this.device.createBindGroup({
-        layout: this.pipelines.composite.getBindGroupLayout(0),
-        entries: [
-          {binding: 0, resource: {buffer: this.strokeUniform}},
-          {binding: 3, resource: {buffer: this.sheetUniform}},
-          {binding: 4, resource: tilePage.arrayView},
-          {binding: 5, resource: maskPage.arrayView},
-        ],
-      }));
+  // batchTints lists the areas that the mask tints, grouped like batchTiles.
+  batchTints(range, tileSize, sheetX, sheetY, strength, inverted) {
+    const {tiles} = this.mask;
+    const {blank} = this.tilePool;
+    const strokes = this.stroke && this.editingMask ? this.stroke.masks : new Map();
+    const byPages = new Map();
+    const rows = new Map();  // The places with a tile or stroke, by y.
+    const add = (x, y, count, tileSlot, maskSlot) => {
+      const key = tileSlot.page.index + ',' + maskSlot.page.index;
+      if (!byPages.has(key)) {
+        byPages.set(key, {tilePage: tileSlot.page, maskPage: maskSlot.page, numbers: []});
+      }
+      byPages.get(key).numbers.push(x * tileSize - sheetX, y * tileSize - sheetY, count * tileSize, tileSize,
+                                    tileSlot.layer, maskSlot.layer, strength, inverted ? 1 : 0);
+    };
+    const addTile = (x, y) => {
+      const tile = tiles.get(tileKey(x, y));
+      const stroke = strokes.get(tileKey(x, y));
+      add(x, y, 1, tile ? tile.slot : blank, stroke ? stroke.slot : this.maskPool.blank);
+      rows.set(y, [...rows.get(y) || [], x]);
+    };
+    for (const {x, y} of tilesInRange(tiles, range)) {
+      addTile(x, y);
     }
-    return this.compositeBindGroups.get(key);
+    for (const {x, y} of tilesInRange(strokes, range)) {
+      if (!tiles.has(tileKey(x, y))) {
+        addTile(x, y);
+      }
+    }
+    // Cover the gaps between them.
+    for (let y = range.y0; inverted && y <= range.y1; y++) {
+      let next = range.x0;
+      for (const x of [...(rows.get(y) || []).sort((a, b) => a - b), range.x1 + 1]) {
+        if (x > next) {
+          add(next, y, x - next, blank, this.maskPool.blank);
+        }
+        next = x + 1;
+      }
+    }
+    return Array.from(byPages.values());
+  }
+
+  // bindGroup returns what the composite or tint pipeline needs to use some pages.
+  bindGroup(pipeline, tilePage, maskPage, protectionPage = null) {
+    const key = [pipeline, tilePage.index, maskPage.index, protectionPage && protectionPage.index].join();
+    if (!this.bindGroups.has(key)) {
+      const entries = [
+        {binding: 0, resource: {buffer: this.strokeUniform}},
+        {binding: 3, resource: {buffer: this.sheetUniform}},
+        {binding: 4, resource: tilePage.arrayView},
+        {binding: 5, resource: maskPage.arrayView},
+      ];
+      if (protectionPage) {
+        entries.push({binding: 10, resource: protectionPage.arrayView});
+      }
+      this.bindGroups.set(key, this.device.createBindGroup(
+          {layout: this.pipelines[pipeline].getBindGroupLayout(0), entries}));
+    }
+    return this.bindGroups.get(key);
   }
 
   // readTiles resolves to the RGBA pixels of each tile, premultiplied by alpha.
@@ -662,6 +827,34 @@ export class Engine {
     return tiles.map((_, i) => bytes.subarray(i * tileBytes, (i + 1) * tileBytes));
   }
 
+  // readPlaces resolves to the opaque RGBA pixels that some layers show at each tile
+  // position {x, y}.  With mask set, that includes a tint where the mask covers.
+  async readPlaces(places, layers, mask) {
+    const bytesPerRow = TILE_SIZE * 4;
+    const placeBytes = bytesPerRow * TILE_SIZE;
+    const texture = this.device.createTexture({
+      size: [TILE_SIZE, TILE_SIZE],
+      format: 'rgba8unorm',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+    });
+    const buffer = this.device.createBuffer({
+      size: placeBytes * places.length,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+    places.forEach(({x, y}, i) => {
+      this.draw(texture.createView(), TILE_SIZE, TILE_SIZE, {x: x * TILE_SIZE, y: y * TILE_SIZE, scale: 1},
+                {present: this.pipelines.presentRGBA, layers, tint: mask ? 0.5 : 0});
+      const encoder = this.device.createCommandEncoder();
+      encoder.copyTextureToBuffer({texture}, {buffer, offset: i * placeBytes, bytesPerRow}, [TILE_SIZE, TILE_SIZE]);
+      this.device.queue.submit([encoder.finish()]);
+    });
+    texture.destroy();
+    await buffer.mapAsync(GPUMapMode.READ);
+    const bytes = new Uint8Array(buffer.getMappedRange().slice(0));
+    buffer.destroy();
+    return places.map((_, i) => bytes.subarray(i * placeBytes, (i + 1) * placeBytes));
+  }
+
   // readView resolves to the opaque RGBA pixels that draw would show.
   async readView(width, height, view) {
     const texture = this.device.createTexture({
@@ -669,7 +862,7 @@ export class Engine {
       format: 'rgba8unorm',
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
     });
-    this.draw(texture.createView(), width, height, view, this.pipelines.presentRGBA);
+    this.draw(texture.createView(), width, height, view, {present: this.pipelines.presentRGBA});
     const bytesPerRow = Math.ceil(width * 4 / 256) * 256;
     const buffer = this.device.createBuffer({
       size: bytesPerRow * height,
@@ -695,9 +888,17 @@ export function newLayer(name) {
   return {id: crypto.randomUUID(), name, visible: true, opacity: 1, tiles: new Map()};
 }
 
-// A tile's pixels never change, so its id also identifies its contents.
-function newTile(x, y, slot, id = crypto.randomUUID()) {
-  return {id, x, y, slot, released: false};
+// newMask returns an empty mask.  It is like a layer, but only the alpha of its
+// tiles matters.  It protects what it covers from strokes, or if inverted, what it
+// doesn't.  When it isn't visible, it does nothing.
+export function newMask() {
+  return {...newLayer('Mask'), inverted: false};
+}
+
+// A tile's pixels never change, so its id also identifies its contents.  color is
+// only set for solid tiles.
+function newTile(x, y, slot, id = crypto.randomUUID(), color = null) {
+  return {id, x, y, slot, color, released: false};
 }
 
 // segmentNearTile reports whether any point within reach of segment a-b could

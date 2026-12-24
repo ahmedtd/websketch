@@ -76,8 +76,17 @@ export class GuideOverlay {
       const [center, edge] = points;
       const r = Math.hypot(edge.x - center.x, edge.y - center.y);
       strong = `M${center.x - r} ${center.y}a${r} ${r} 0 1 0 ${2 * r} 0a${r} ${r} 0 1 0 ${-2 * r} 0`;
+    } else if (guides.active === 'rectangle') {
+      strong = `M${points.map(p => `${p.x} ${p.y}`).join('L')}Z`;
+    } else if (guides.active === 'ellipse') {
+      const [a, b, c, d] = points;
+      const [left, right] = [[a, d], [b, c]].map(([p, q]) => `${(p.x + q.x) / 2} ${(p.y + q.y) / 2}`);
+      const radii = [b, d].map(p => Math.hypot(p.x - a.x, p.y - a.y) / 2).join(' ');
+      const turn = `${radii} ${guide.up * 180 / Math.PI} 1 0`;
+      strong = `M${left}A${turn} ${right}A${turn} ${left}`;
+      faint = `M${points.map(p => `${p.x} ${p.y}`).join('L')}Z`;
     } else {
-      segmentsOf(guide.points).forEach((curve, i) => {
+      segmentsOf(guide.points, guide.closed).forEach((curve, i) => {
         const [a, b, c, d] = curve.map(toScreen);
         strong += `${i === 0 ? `M${a.x} ${a.y}` : ''}C${b.x} ${b.y} ${c.x} ${c.y} ${d.x} ${d.y}`;
       });
@@ -133,11 +142,11 @@ function arrowPath(from, to) {
 //   'arrow'    the tip of a perspective's arrow
 // scale is CSS pixels per world pixel.
 export function grabPoints(guides, scale) {
-  const {points} = guides.current;
+  const {points, closed} = guides.current;
   const parts = points.map(({x, y}, index) => ({part: 'point', index, x, y}));
   if (guides.active === 'bezier' && guides.selected >= 0) {
     const index = guides.selected;
-    for (const [side, control] of Object.entries(controlsOf(points)[index])) {
+    for (const [side, control] of Object.entries(controlsOf(points, closed)[index])) {
       if (control) {
         parts.push({part: 'control', index, side, ...control});
       }

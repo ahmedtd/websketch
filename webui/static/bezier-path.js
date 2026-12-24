@@ -34,26 +34,30 @@ function withLength(v, length) {
 export const newNode = (x, y) => ({x, y, cusp: false, in: null, out: null});
 
 // controlsOf returns the positions {in, out} of every node's control points.
-// Those outside the ends of the path are null.
-export function controlsOf(nodes) {
+// Those outside the ends of the path are null.  A closed path has no ends: it goes
+// on from the last node to the first.
+export function controlsOf(nodes, closed = false) {
   const last = nodes.length - 1;
+  const nodeAt = i => nodes[(i + nodes.length) % nodes.length];
+  const hasBefore = i => closed || i > 0;
+  const hasAfter = i => closed || i < last;
   const controls = nodes.map((node, i) => {
     const at = side => node[side] ? plus(node, node[side]) : null;
-    const control = {in: i > 0 ? at('in') : null, out: i < last ? at('out') : null};
-    if (node.cusp || i === 0 || i === last || (control.in && control.out)) {
+    const control = {in: hasBefore(i) ? at('in') : null, out: hasAfter(i) ? at('out') : null};
+    if (node.cusp || !hasBefore(i) || !hasAfter(i) || (control.in && control.out)) {
       return control;
     }
     // Go through at the angle halfway between the directions to its neighbors.
-    const before = distance(nodes[i - 1], node);
-    const after = distance(nodes[i + 1], node);
+    const before = distance(nodeAt(i - 1), node);
+    const after = distance(nodeAt(i + 1), node);
     let along;
     if (control.in) {
       along = minus(node, control.in);
     } else if (control.out) {
       along = minus(control.out, node);
     } else {
-      const forward = withLength(minus(nodes[i + 1], node), 1);
-      along = minus(forward, withLength(minus(nodes[i - 1], node), 1));
+      const forward = withLength(minus(nodeAt(i + 1), node), 1);
+      along = minus(forward, withLength(minus(nodeAt(i - 1), node), 1));
       if (Math.hypot(along.x, along.y) < 1e-6) {
         along = {x: -forward.y, y: forward.x};  // It doubles back on itself.
       }
@@ -63,17 +67,21 @@ export function controlsOf(nodes) {
   });
 
   // Ends and corners bend as little as the other end of the segment allows.
+  const controlsAt = i => controls[(i + nodes.length) % nodes.length];
   const relaxed = (node, other, control) => control ? between(node, control, 0.5) : between(node, other, 1 / 3);
   return controls.map((control, i) => ({
-    in: control.in || (i > 0 ? relaxed(nodes[i], nodes[i - 1], controls[i - 1].out) : null),
-    out: control.out || (i < last ? relaxed(nodes[i], nodes[i + 1], controls[i + 1].in) : null),
+    in: control.in || (hasBefore(i) ? relaxed(nodes[i], nodeAt(i - 1), controlsAt(i - 1).out) : null),
+    out: control.out || (hasAfter(i) ? relaxed(nodes[i], nodeAt(i + 1), controlsAt(i + 1).in) : null),
   }));
 }
 
 // segmentsOf returns the four points of each of the path's curves.
-export function segmentsOf(nodes) {
-  const controls = controlsOf(nodes);
-  return nodes.slice(1).map((node, i) => [nodes[i], controls[i].out, controls[i + 1].in, node]);
+export function segmentsOf(nodes, closed = false) {
+  const controls = controlsOf(nodes, closed);
+  return (closed ? nodes : nodes.slice(1)).map((_, i) => {
+    const next = (i + 1) % nodes.length;
+    return [nodes[i], controls[i].out, controls[next].in, nodes[next]];
+  });
 }
 
 function pointOn([a, b, c, d], t) {
@@ -83,9 +91,9 @@ function pointOn([a, b, c, d], t) {
 }
 
 // pathShape returns a path of two or more nodes as a shape; see shapeOf in
-// guides.js.  Whole numbers t are the nodes.
-export function pathShape(nodes) {
-  const segments = segmentsOf(nodes);
+// guides.js.  Whole numbers t are the nodes.  count is how many curves it has.
+export function pathShape(nodes, closed = false) {
+  const segments = segmentsOf(nodes, closed);
   const at = t => {
     const i = Math.min(segments.length - 1, Math.max(0, Math.floor(t)));
     return pointOn(segments[i], t - i);
@@ -155,7 +163,7 @@ export function pathShape(nodes) {
       stops.push(i - margin(c), i, i + margin(b));
     }
   });
-  return {at, nearest, step: Math.min(1 / 16, Math.sqrt(8 * FLATNESS / bend)), stops};
+  return {at, nearest, count: segments.length, step: Math.min(1 / 16, Math.sqrt(8 * FLATNESS / bend)), stops};
 }
 
 // These return a new list of nodes.
@@ -172,16 +180,18 @@ export function moveControl(nodes, index, side, x, y) {
 }
 
 // insertNode adds a node on the path, at t.
-export function insertNode(nodes, t) {
-  const i = Math.min(nodes.length - 2, Math.floor(t));
+export function insertNode(nodes, t, closed = false) {
+  const segments = segmentsOf(nodes, closed);
+  const i = Math.min(segments.length - 1, Math.floor(t));
+  const next = (i + 1) % nodes.length;
   const part = t - i;
-  const [a, b, c, d] = segmentsOf(nodes)[i];
+  const [a, b, c, d] = segments[i];
   const [ab, bc, cd] = [between(a, b, part), between(b, c, part), between(c, d, part)];
   const [abc, bcd] = [between(ab, bc, part), between(bc, cd, part)];
   const middle = between(abc, bcd, part);
   const node = newNode(middle.x, middle.y);
   const before = {...nodes[i]};
-  const after = {...nodes[i + 1]};
+  const after = {...nodes[next]};
   // Keep the shape of curves that were adjusted by hand.
   if (before.out || after.in) {
     node.in = minus(abc, middle);
@@ -189,7 +199,7 @@ export function insertNode(nodes, t) {
     before.out = before.out && minus(ab, a);
     after.in = after.in && minus(cd, d);
   }
-  return [...nodes.slice(0, i), before, node, after, ...nodes.slice(i + 2)];
+  return nodes.with(i, before).with(next, after).toSpliced(i + 1, 0, node);
 }
 
 // setCusp makes a node a corner, or smooth.  Either way, its control points go

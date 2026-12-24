@@ -4,8 +4,9 @@
 import {Autosave} from './autosave.js';
 import {controlsOf, insertNode, moveControl, newNode, pathShape, setCusp} from './bezier-path.js';
 import {makeBrush} from './brushes.js';
-import {Engine, segmentNearTile} from './engine.js';
+import {Engine, newLayer, segmentNearTile} from './engine.js';
 import {exportJPEG, exportSize, renderRegion} from './export-jpeg.js';
+import {fill} from './fill.js';
 import {openGPU} from './gpu.js';
 import {clipLine} from './guide-overlay.js';
 import {Guides, linesFrom, shapeOf} from './guides.js';
@@ -736,6 +737,293 @@ test('guide lines are cut off at the edges of the screen', () => {
   equal(clipLine({x: 50, y: 150}, 1, 0, -Infinity, Infinity, 200, 100), '', 'outside');
 });
 
+test('boxes keep their opposite corner still, and turn about their middle', () => {
+  const shapes = new Guides();
+  shapes.use('rectangle', AREA);
+  const near = (p, x, y, what) => check(Math.hypot(p.x - x, p.y - y) < 1e-6, `${what}: ${p.x}, ${p.y}`);
+  shapes.movePoint(0, 100, 100);
+  shapes.movePoint(2, 300, 200);
+  shapes.current.points.forEach((p, i) => near(p, ...[[100, 100], [300, 100], [300, 200], [100, 200]][i], 'corner ' + i));
+  shapes.movePoint(3, 50, 260);
+  near(shapes.current.points[1], 300, 100, 'opposite corner');
+  near(shapes.current.points[0], 50, 100, 'corner above');
+  shapes.toggleEqual();
+  shapes.movePoint(2, 400, 180);
+  const [a, b, c, d] = shapes.current.points;
+  check(Math.abs(Math.hypot(b.x - a.x, b.y - a.y) - Math.hypot(d.x - a.x, d.y - a.y)) < 1e-6, 'not square');
+  shapes.pointUpAt((a.x + c.x) / 2 + 100, (a.y + c.y) / 2);
+  near(shapes.current.points[0], b.x, b.y, 'a quarter turn');
+  // Pulled past the opposite corner while turned, it is still a box.
+  shapes.movePoint(0, 0, 0);
+  const [e, f, g, h] = shapes.current.points;
+  near({x: e.x + g.x, y: e.y + g.y}, f.x + h.x, f.y + h.y, 'middle');
+  check(Math.abs((f.x - e.x) * (h.x - e.x) + (f.y - e.y) * (h.y - e.y)) < 1e-6, 'corners are not square');
+});
+
+test('a closed path is smooth where it joins, and can get a point there', () => {
+  const nodes = [newNode(0, 0), newNode(100, 0), newNode(100, 100), newNode(0, 100)];
+  const [first] = controlsOf(nodes, true);
+  check(Math.abs(first.in.x * first.out.y - first.in.y * first.out.x) < 1e-6, 'not smooth');
+  const shape = pathShape(nodes, true);
+  equal([shape.count, shape.at(4)], [4, {x: 0, y: 0}], 'end');
+  const more = insertNode(nodes, 3.5, true);
+  equal([more.length, more[4].x < 0, Math.round(more[4].y)], [5, true, 50], 'added point');
+  const pair = pathShape(nodes.slice(0, 2), true);
+  check(Math.abs(pair.at(0.5).y - pair.at(1.5).y) > 10, 'two points should make a loop');
+});
+
+test('shapes are drawn with exact corners, and no mark where they close', async () => {
+  const engine = await Engine.create(device, FORMAT);
+  const shapes = new Guides();
+  shapes.use('rectangle', AREA);
+  shapes.movePoint(0, 50.5, 50.5);
+  shapes.movePoint(2, 150.5, 150.5);
+  engine.beginStroke(PENCIL);
+  engine.strokeAlong(shapes.outline(), 0.5);
+  check(engine.endStroke(), 'nothing was drawn');
+  let {dark} = await screenshot(engine, new View(), 200, 200);
+  for (const [x, y] of [[50, 50], [150, 50], [150, 150], [50, 150], [100, 50], [50, 100]]) {
+    check(dark(x, y) > 200, `nothing at ${x}, ${y}`);
+  }
+  equal([dark(100, 100), dark(45, 45)], [0, 0], 'elsewhere');
+
+  engine.undo();
+  shapes.use('ellipse', AREA);
+  shapes.movePoint(0, 40.5, 40.5);
+  shapes.movePoint(2, 160.5, 160.5);
+  engine.beginStroke(makeBrush('airbrush', {size: 30, color: '#000000', opacity: 1}));
+  engine.strokeAlong(shapes.outline(), 0.45);
+  engine.endStroke();
+  ({dark} = await screenshot(engine, new View(), 200, 200));
+  const around = [[160, 100], [40, 100], [100, 40], [100, 160]].map(([x, y]) => dark(x, y));
+  check(Math.max(...around) - Math.min(...around) < 12, `uneven: ${around}`);
+});
+
+const RED = [1, 0, 0];
+
+// drawBox outlines a box with a pencil.
+function drawBox(engine, x0, y0, x1, y1, brush = PENCIL) {
+  engine.beginStroke(brush);
+  engine.strokeAlong([[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]].map(([x, y]) => ({x, y})), 0.5);
+  engine.endStroke();
+}
+
+// pixels returns a function that gives [r, g, b] of a pixel engine shows.
+async function pixels(engine, width, height, view = new View()) {
+  const {bytes} = await screenshot(engine, view, width, height);
+  const bytesPerRow = Math.ceil(width * 4 / 256) * 256;
+  return (x, y) => [2, 1, 0].map(i => bytes[y * bytesPerRow + x * 4 + i]);
+}
+
+test('filling a big area uses solid tiles inside it, and undoes at once', async () => {
+  const engine = await Engine.create(device, FORMAT);
+  drawBox(engine, -100, -100, 1900, 1900);
+  const slots = () => engine.tilePool.pages.length * 64 - engine.tilePool.free.length;
+  const before = slots();
+  const outline = engine.activeLayer.tiles.size;
+  check(await fill(engine, 500, 500, RED, 1), 'nothing changed');
+  const {tiles} = engine.activeLayer;
+  equal([tiles.size, Array.from(tiles.values()).filter(tile => tile.color).length], [81, 81 - outline], 'tiles');
+  equal(slots() - before, outline + 1, 'memory used');
+  const at = await pixels(engine, 600, 600, Object.assign(new View(), {x: -150, y: -150}));
+  equal([at(300, 300), at(20, 20), at(560, 60)], [[255, 0, 0], [255, 255, 255], [255, 0, 0]], 'colors');
+
+  // Drawing on a solid tile changes only that one.
+  drawLine(engine, [[600, 600], [640, 600]]);
+  engine.endStroke();
+  equal(Array.from(tiles.values()).filter(tile => tile.color).length, 81 - outline - 1, 'solid tiles left');
+  engine.undo();
+  engine.undo();
+  equal(tiles.size, outline, 'tiles after undoing');
+  engine.replaceSketch(engine.layers.slice(0, 0).concat(newLayer('A')), null);
+  equal([slots(), engine.solids.size], [1, 0], 'everything is freed');
+});
+
+test('filling an area that isn’t closed is refused, and changes nothing', async () => {
+  const engine = await Engine.create(device, FORMAT);
+  const refused = async (x, y) => {
+    let message = '';
+    await fill(engine, x, y, RED, 1).catch(err => {
+      message = err.message;
+    });
+    check(/isn’t closed/.test(message), `message is “${message}”`);
+  };
+  await refused(5, 5);
+  drawLine(engine, [[100, 100], [700, 100], [700, 700], [100, 700]]);
+  engine.endStroke();
+  const {size} = engine.activeLayer.tiles;
+  await refused(300, 300);
+  equal([engine.activeLayer.tiles.size, engine.history.done.length], [size, 1], 'tiles and history');
+});
+
+test('a fill leaves no gap at soft edges, and can be filled again', async () => {
+  const BLUE = [0, 0, 1];
+  for (const separate of [false, true]) {
+    const engine = await Engine.create(device, FORMAT);
+    drawBox(engine, 200.3, 50.4, 300.6, 150.7, makeBrush('pencil', {size: 6, color: '#000000', opacity: 1}));
+    if (separate) {
+      // Color on a layer below the lines.
+      const [ink] = engine.layers;
+      engine.addLayer('Color');
+      engine.moveLayer(-1);
+      check(engine.layers[1] === ink, 'wrong order');
+    }
+    for (const [color, on, off] of [[RED, 0, 2], [BLUE, 2, 0]]) {
+      await fill(engine, 250, 100, color, 1);
+      const at = await pixels(engine, 400, 200);
+      equal(at(250, 100).map(n => n === 255), color.map(n => n === 1), 'middle');
+      equal(at(190, 100), [255, 255, 255], 'outside');
+      // Going into the line, the color only gets darker.
+      for (let x = 230; x > 200; x--) {
+        const here = at(x, 100);
+        check(here[1] < 40 && here[off] < 40, `pixel ${x} is ${here}, separate layers: ${separate}`);
+        check(here[on] <= at(x + 1, 100)[on] + 2, `pixel ${x} is lighter`);
+      }
+    }
+  }
+});
+
+test('a partly opaque fill mixes with what is there', async () => {
+  const engine = await Engine.create(device, FORMAT);
+  drawBox(engine, 20, 20, 120, 120);
+  await fill(engine, 60, 60, RED, 0.5);
+  const [r, g] = (await pixels(engine, 200, 200))(60, 60);
+  check(r === 255 && Math.abs(g - 128) <= 1, `${r}, ${g}`);
+});
+
+test('the mask protects what it covers, while drawing and after, and can be inverted', async () => {
+  for (const inverted of [false, true]) {
+    const engine = await Engine.create(device, FORMAT);
+    const wide = makeBrush('pencil', {size: 40, color: '#000000', opacity: 1});
+    engine.editingMask = true;
+    drawLine(engine, [[100, 60], [100, 180]], 0.5, wide);
+    engine.endStroke();
+    engine.editingMask = false;
+    equal([engine.mask.tiles.size, engine.activeLayer.tiles.size], [1, 0], 'tiles');
+    engine.updateLayer(engine.mask, {inverted});
+    drawLine(engine, [[40, 100], [480, 100]], 0.5, wide);
+    engine.addSegments(engine.stroke.path.finish());
+    const live = await screenshot(engine, new View(), 550, 200);
+    engine.endStroke();
+    const {dark, bytes} = await screenshot(engine, new View(), 550, 200);
+    check(maxDifference(live.bytes, bytes) <= 2, 'changed when the pen lifted');
+    const [covered, open] = inverted ? [255, 0] : [0, 255];
+    equal([dark(100, 100), dark(50, 100), dark(400, 100)], [covered, open, open], 'darkness');
+    equal(engine.activeLayer.tiles.size, inverted ? 1 : 2, 'layer tiles');
+
+    // It also protects from erasing and filling.
+    drawLine(engine, [[40, 100], [480, 100]], 1, makeBrush('eraser', {size: 100}));
+    engine.endStroke();
+    const erased = await screenshot(engine, new View(), 550, 200);
+    equal([erased.dark(100, 100), erased.dark(400, 100)], [0, 0], 'after erasing');
+  }
+});
+
+test('fills stop at the mask, and can fill the mask itself', async () => {
+  const engine = await Engine.create(device, FORMAT);
+  drawBox(engine, 20, 20, 1000, 1000);
+  drawLine(engine, [[20, 500], [1000, 500]]);  // The mask ignores this.
+  engine.endStroke();
+  engine.editingMask = true;
+  check(await fill(engine, 600, 300, RED, 1), 'the drawing did not enclose anything');
+  equal([engine.mask.tiles.has('1,1'), engine.mask.tiles.has('1,3')], [true, false], 'enclosed by the drawing');
+  engine.undo();
+  drawBox(engine, 300, 300, 900, 900);
+  check(await fill(engine, 600, 600, RED, 1), 'the mask did not change');
+  check(Array.from(engine.mask.tiles.values()).some(tile => tile.color), 'no solid tiles');
+  engine.editingMask = false;
+  await fill(engine, 100, 100, RED, 1);
+  let at = await pixels(engine, 1100, 1100);
+  equal([at(600, 400), at(600, 600), at(100, 100), at(980, 400)],
+        [[255, 255, 255], [255, 255, 255], [255, 0, 0], [255, 0, 0]], 'colors');
+  engine.undo();
+  engine.updateLayer(engine.mask, {inverted: true});
+  await fill(engine, 100, 100, RED, 1);
+  at = await pixels(engine, 1100, 1100);
+  equal([at(600, 400), at(100, 100)], [[255, 0, 0], [255, 255, 255]], 'inverted');
+  engine.updateLayer(engine.mask, {inverted: false});
+  check(engine.clearMask(), 'nothing to clear');
+  equal([engine.mask.tiles.size, engine.protection()], [0, 0], 'cleared');
+  engine.undo();
+  check(engine.mask.tiles.size > 0, 'clearing did not undo');
+});
+
+test('the tint shows exactly what is protected', async () => {
+  const engine = await Engine.create(device, FORMAT);
+  engine.editingMask = true;
+  drawLine(engine, [[300, 100], [301, 100]], 0.5, makeBrush('pencil', {size: 40, color: '#000000', opacity: 1}));
+  for (const inverted of [false, true]) {
+    for (const scale of [1, 0.25]) {
+      const texture = device.createTexture({size: [600, 300], format: 'rgba8unorm',
+                                            usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC});
+      engine.draw(texture.createView(), 600, 300, Object.assign(new View(), {scale, x: -10, y: -10}),
+                  {present: engine.pipelines.presentRGBA, tint: 1, inverted});
+      const buffer = device.createBuffer({size: 2560 * 300, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ});
+      const encoder = device.createCommandEncoder();
+      encoder.copyTextureToBuffer({texture}, {buffer, bytesPerRow: 2560}, [600, 300]);
+      device.queue.submit([encoder.finish()]);
+      await buffer.mapAsync(GPUMapMode.READ);
+      const bytes = new Uint8Array(buffer.getMappedRange());
+      const tinted = (x, y) => bytes[Math.round((y + 10) * scale) * 2560 + Math.round((x + 10) * scale) * 4 + 1] < 100;
+      for (const [x, y, covered] of [[300, 100, true], [240, 100, false], [500, 100, false], [30, 270, false]]) {
+        equal(tinted(x, y), covered !== inverted, `at ${x}, ${y}, inverted ${inverted}, scale ${scale}`);
+      }
+    }
+  }
+});
+
+test('files from before there were masks still open', async () => {
+  const engine = await Engine.create(device, FORMAT);
+  drawLine(engine, [[50, 50], [400, 90]]);
+  engine.endStroke();
+  const file = await writeSketch(engine, new View(), new Guides());
+  const {header, dataStart} = await readHeader(file);
+  delete header.mask;
+  const old = new TextEncoder().encode(JSON.stringify({...header, version: 1}));
+  const length = new DataView(new ArrayBuffer(8));
+  length.setBigUint64(0, BigInt(old.length), true);
+  const opened = await Engine.create(device, FORMAT);
+  await readSketch(opened, new Blob([length.buffer, old, file.slice(dataStart)]));
+  equal([opened.activeLayer.tiles.size, opened.mask.tiles.size, opened.protection()], [2, 0, 0], 'opened');
+});
+
+test('solid tiles and the mask are saved, in files and by autosave', async () => {
+  const engine = await Engine.create(device, FORMAT);
+  drawBox(engine, 20, 20, 1000, 1000);
+  await fill(engine, 600, 600, RED, 1);
+  engine.editingMask = true;
+  drawLine(engine, [[50, 50], [90, 90]]);
+  engine.endStroke();
+  engine.updateLayer(engine.mask, {inverted: true});
+  const describe = ({layers: [layer], mask}) => ({
+    solid: Array.from(layer.tiles.values()).filter(tile => tile.color).map(tile => [tile.x, tile.y, ...tile.color]).sort(),
+    tiles: layer.tiles.size, mask: [mask.visible, mask.inverted, mask.tiles.size],
+  });
+  const want = describe(engine);
+  equal([want.solid.length, want.mask], [4, [true, true, 1]], 'before saving');
+
+  const file = await writeSketch(engine, new View(), new Guides());
+  const opened = await Engine.create(device, FORMAT);
+  await readSketch(opened, file);
+  equal(describe(opened), want, 'opened');
+  check(maxDifference((await screenshot(engine, new View(), 600, 600)).bytes,
+                      (await screenshot(opened, new View(), 600, 600)).bytes) === 0, 'it looks different');
+
+  const name = 'test-' + crypto.randomUUID();
+  const saver = new Autosave(engine, new View(), new Guides(), () => {}, name);
+  await saver.start();
+  await saver.save();
+  const stored = saver.savedTiles.size;
+  equal(stored, want.tiles - 4 + 1, 'stored tiles');
+  const restored = await Engine.create(device, FORMAT);
+  const loader = new Autosave(restored, new View(), new Guides(), () => {}, name);
+  loader.database = saver.database;
+  await loader.restore();
+  equal(describe(restored), want, 'restored');
+  saver.database.close();
+  indexedDB.deleteDatabase(name);
+});
+
 test('a saved file opens as the same sketch, and drawing during the save is left out', async () => {
   const engine = await sampleSketch();
   const same = await sampleSketch();
@@ -789,7 +1077,7 @@ test('damaged files are refused, and leave the sketch alone', async () => {
     'huge header length': new Blob([new Uint8Array(8).fill(255), good.subarray(8)]),
     'damaged tile': new Blob([damaged]),
     'not a sketch': new Blob(['x'.repeat(5000)]),
-    'newer version': withHeader(h => { h.version = 2; }),
+    'newer version': withHeader(h => { h.version = 3; }),
     'other tile size': withHeader(h => { h.tileSize = 128; }),
     'no layers': withHeader(h => { h.layers = []; }),
     'bad active layer': withHeader(h => { h.activeLayer = 9; }),

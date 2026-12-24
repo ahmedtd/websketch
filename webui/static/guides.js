@@ -23,6 +23,18 @@ export const GUIDE_KINDS = {
   bezier: {name: 'Bézier curve', points: [[0.35, 0.6], [0.5, 0.35], [0.65, 0.6]], snap: true},
 };
 
+// Shapes to draw, as opposed to guides to draw along.  They can also be paths, as
+// above.
+//   box   it is a box: its points are the corners, clockwise from the top left when
+//         up is 0
+//   size  how big to make it at first, as fractions of the smaller side of the view
+export const BOX_KINDS = {
+  rectangle: {name: 'Rectangle', box: true, size: [0.45, 0.3]},
+  ellipse: {name: 'Ellipse', box: true, size: [0.45, 0.3]},
+};
+
+const KINDS = {...GUIDE_KINDS, ...BOX_KINDS};
+
 // An up direction this close to the top of the canvas becomes exactly that.
 const UPRIGHT_WITHIN = 6 * Math.PI / 180;
 
@@ -34,12 +46,15 @@ const mix = (a, b, t) => a + (b - a) * t;
 
 export const isPerspective = kind => kind.startsWith('perspective');
 
-// Guides holds the guide in use, and remembers the others.
+// Guides holds the guide in use, and remembers the others.  The shape being drawn,
+// if there is one, is in a Guides of its own.
 export class Guides {
   constructor() {
     this.active = null;   // A key of GUIDE_KINDS, or null for no guide.
-    // {points: [{x, y}], snap, up}, by kind.  up is the angle of a perspective's
-    // up direction, in radians clockwise from the top of the canvas.
+    // {points: [{x, y}], snap, up}, by kind.  up is the angle of the up direction of
+    // a perspective or box, in radians clockwise from the top of the canvas.  Shapes
+    // may also have closed, for a path that ends where it starts, or equal, for a box
+    // that is kept square.
     this.settings = {};
     this.selected = -1;   // The index of the path's selected node, or -1.
   }
@@ -54,7 +69,7 @@ export class Guides {
     this.active = kind;
     this.selected = -1;
     if (kind && !this.settings[kind]) {
-      this.settings[kind] = {points: [], snap: GUIDE_KINDS[kind].snap, up: 0};
+      this.settings[kind] = {points: [], snap: Boolean(KINDS[kind].snap), up: 0};
       this.center(area);
     }
   }
@@ -70,6 +85,13 @@ export class Guides {
       this.current.points = points.map(p => ({...p, x: p.x + dx, y: p.y + dy}));
       return;
     }
+    const {box, size} = KINDS[this.active];
+    if (box) {
+      const half = size.map(n => n * Math.min(width, height) / 2);
+      this.current.points = boxAround({x: x + width / 2, y: y + height / 2}, ...half, 0);
+      this.current.up = 0;
+      return;
+    }
     const make = this.active === 'bezier' ? newNode : (px, py) => ({x: px, y: py});
     this.current.points = GUIDE_KINDS[this.active].points.map(
         ([fx, fy]) => make(x + fx * width, y + fy * height));
@@ -79,10 +101,17 @@ export class Guides {
   // arrow returns the current guide's arrow for the up direction, as its two ends
   // {from, to}, or null if it doesn't have one.
   arrow(length) {
-    if (!GUIDE_KINDS[this.active].axes) {
+    const {axes, box} = KINDS[this.active];
+    const {points, up} = this.current;
+    if (box) {
+      const middle = middleOf(points);
+      const half = distance(points[0], points[3]) / 2;
+      const at = far => ({x: middle.x + far * Math.sin(up), y: middle.y - far * Math.cos(up)});
+      return {from: at(half), to: at(half + length)};
+    }
+    if (!axes) {
       return null;
     }
-    const {points, up} = this.current;
     // Halfway along the horizon, or at the only vanishing point.
     const other = points[1] || points[0];
     const from = {x: (points[0].x + other.x) / 2, y: (points[0].y + other.y) / 2};
@@ -91,16 +120,31 @@ export class Guides {
 
   // pointUpAt turns the up direction towards a position.
   pointUpAt(x, y) {
-    const {from} = this.arrow(1);
-    if (x !== from.x || y !== from.y) {
-      const up = Math.atan2(x - from.x, from.y - y);
-      this.current.up = Math.abs(up) < UPRIGHT_WITHIN ? 0 : up;
+    const {current} = this;
+    const {box} = KINDS[this.active];
+    const from = box ? middleOf(current.points) : this.arrow(1).from;
+    if (x === from.x && y === from.y) {
+      return;
     }
+    const angle = Math.atan2(x - from.x, from.y - y);
+    const up = Math.abs(angle) < UPRIGHT_WITHIN ? 0 : angle;
+    if (box) {
+      const [cos, sin] = [Math.cos(up - current.up), Math.sin(up - current.up)];
+      current.points = current.points.map(p => {
+        const [dx, dy] = [p.x - from.x, p.y - from.y];
+        return {x: from.x + dx * cos - dy * sin, y: from.y + dx * sin + dy * cos};
+      });
+    }
+    current.up = up;
   }
 
   // movePoint moves one of the current guide's points, and any that go with it.
   movePoint(index, x, y) {
-    const {points} = this.current;
+    const {points, up, equal} = this.current;
+    if (KINDS[this.active].box) {
+      this.current.points = moveCorner(points, index, x, y, up, equal);
+      return;
+    }
     const dx = x - points[index].x;
     const dy = y - points[index].y;
     // A circle's center takes the whole circle along.
@@ -108,16 +152,36 @@ export class Guides {
     this.current.points = points.map((p, i) => all || i === index ? {...p, x: p.x + dx, y: p.y + dy} : p);
   }
 
+  // moveBy moves the whole guide.
+  moveBy(dx, dy) {
+    this.current.points = this.current.points.map(p => ({...p, x: p.x + dx, y: p.y + dy}));
+  }
+
+  // toggleEqual starts or stops keeping a box square.
+  toggleEqual() {
+    const {points, up, equal} = this.current;
+    this.current.equal = !equal;
+    if (!equal) {
+      const half = Math.max(distance(points[0], points[1]), distance(points[0], points[3])) / 2;
+      this.current.points = boxAround(middleOf(points), half, half, up);
+    }
+  }
+
   // The rest of the editing is only for paths.
+
+  // toggleClosed joins the path's ends, or separates them.
+  toggleClosed() {
+    this.current.closed = !this.current.closed;
+  }
 
   // onPath returns where the path is within reach of a position, as a number to
   // pass to insertNode, or null.
   onPath(x, y, reach) {
-    const {points} = this.current;
+    const {points, closed} = this.current;
     if (this.active !== 'bezier' || points.length < 2) {
       return null;
     }
-    const shape = pathShape(points);
+    const shape = pathShape(points, closed);
     const t = shape.nearest({x, y}, null);
     const on = shape.at(t);
     return Math.hypot(on.x - x, on.y - y) <= reach ? t : null;
@@ -125,13 +189,13 @@ export class Guides {
 
   // insertNode adds a node on the path and selects it.
   insertNode(t) {
-    const {points} = this.current;
-    this.current.points = insertNode(points, t);
-    this.selected = Math.min(points.length - 2, Math.floor(t)) + 1;
+    const {points, closed} = this.current;
+    this.current.points = insertNode(points, t, closed);
+    this.selected = Math.min(points.length - (closed ? 1 : 2), Math.floor(t)) + 1;
   }
 
   isEnd(index) {
-    return index === 0 || index === this.current.points.length - 1;
+    return !this.current.closed && (index === 0 || index === this.current.points.length - 1);
   }
 
   // extend adds a node beyond one of the path's ends, starting in the same place,
@@ -178,15 +242,45 @@ export class Guides {
 
   // shape returns the current guide's position, for undoing changes to it.
   shape() {
-    const {points, up} = this.current;
-    return structuredClone({kind: this.active, points, up});
+    const {points, up, closed = false, equal = false} = this.current;
+    return structuredClone({kind: this.active, points, up, closed, equal});
   }
 
   // restore puts back what shape returned, and shows that guide.
-  restore({kind, points, up}) {
+  restore({kind, ...shape}) {
     this.active = kind;
-    Object.assign(this.settings[kind], structuredClone({points, up}));
-    this.selected = Math.min(this.selected, points.length - 1);
+    Object.assign(this.settings[kind], structuredClone(shape));
+    this.selected = Math.min(this.selected, shape.points.length - 1);
+  }
+
+  // outline returns points along the shape, close enough together that straight
+  // lines between them look like it.
+  outline() {
+    const {points, closed} = this.current;
+    switch (this.active) {
+    case 'rectangle':
+      return [...points, points[0]];
+    case 'ellipse': {
+      const middle = middleOf(points);
+      const half = (a, b) => ({x: (b.x - a.x) / 2, y: (b.y - a.y) / 2});
+      const across = half(points[0], points[1]);
+      const down = half(points[0], points[3]);
+      const radius = Math.max(Math.hypot(across.x, across.y), Math.hypot(down.x, down.y));
+      const count = Math.max(64, Math.ceil(TAU / Math.sqrt(8 * FLATNESS / radius)));
+      return Array.from({length: count + 1}, (_, i) => {
+        const t = TAU * (i % count) / count;
+        return {x: middle.x + across.x * Math.cos(t) + down.x * Math.sin(t),
+                y: middle.y + across.y * Math.cos(t) + down.y * Math.sin(t)};
+      });
+    }
+    case 'bezier': {
+      const shape = pathShape(points, closed);
+      const steps = Math.ceil(1 / shape.step);
+      return Array.from({length: shape.count * steps + 1}, (_, i) => shape.at(i / steps));
+    }
+    default:
+      throw new Error('can’t outline ' + this.active);
+    }
   }
 
   // follow returns something to pass a new stroke's samples through, or null if
@@ -220,6 +314,42 @@ export class Guides {
       this.settings[kind] = {points: kind === 'bezier' && isSingleCurve(points) ? nodesOf(points) : points, snap, up};
     }
   }
+}
+
+const distance = (p, q) => Math.hypot(p.x - q.x, p.y - q.y);
+const middleOf = ([a, , c]) => ({x: (a.x + c.x) / 2, y: (a.y + c.y) / 2});
+
+// boxAround returns the corners of a box, given half its width and height.
+function boxAround({x, y}, halfWidth, halfHeight, up) {
+  const [cos, sin] = [Math.cos(up), Math.sin(up)];
+  return [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([across, down]) => {
+    const [dx, dy] = [across * halfWidth, down * halfHeight];
+    return {x: x + dx * cos - dy * sin, y: y + dx * sin + dy * cos};
+  });
+}
+
+// moveCorner returns the corners of a box after moving one, with the opposite one
+// staying where it is.
+function moveCorner(points, index, x, y, up, equal) {
+  const fixed = points[(index + 2) % 4];
+  const [cos, sin] = [Math.cos(up), Math.sin(up)];
+  let width = (x - fixed.x) * cos + (y - fixed.y) * sin;
+  let height = (y - fixed.y) * cos - (x - fixed.x) * sin;
+  if (equal) {
+    const side = Math.max(Math.abs(width), Math.abs(height));
+    width = width < 0 ? -side : side;
+    height = height < 0 ? -side : side;
+  }
+  const corner = (w, h) => ({x: fixed.x + w * cos - h * sin, y: fixed.y + w * sin + h * cos});
+  // Going around, sides alternate between the box's width and height.
+  const next = index % 2 === 0 ? corner(0, height) : corner(width, 0);
+  const previous = index % 2 === 0 ? corner(width, 0) : corner(0, height);
+  const moved = [];
+  moved[index] = corner(width, height);
+  moved[(index + 1) % 4] = next;
+  moved[(index + 2) % 4] = fixed;
+  moved[(index + 3) % 4] = previous;
+  return moved;
 }
 
 const isSingleCurve = points => points.length === 4 && points[0].cusp === undefined;

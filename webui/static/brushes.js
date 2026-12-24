@@ -5,6 +5,8 @@ export const TOOLS = {
   pencil: {name: 'Pencil', key: 'p', minSize: 1, maxSize: 40, size: 4, opacity: 1},
   eraser: {name: 'Eraser', key: 'e', minSize: 4, maxSize: 600, size: 40},
   airbrush: {name: 'Airbrush', key: 'a', minSize: 10, maxSize: 1200, size: 160, opacity: 1},
+  // This one isn't a brush; see fill.js.
+  fill: {name: 'Fill', key: 'f', opacity: 1},
 };
 
 // parseColor turns #rrggbb into three numbers from 0 to 1.

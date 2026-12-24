@@ -37,6 +37,14 @@ Files, export, guides and zoom are in the menu at the top right.
   space bar, and drag. The wheel and one finger also work.
 - **Zoom:** Ctrl and the wheel, pinch, `+` and `-`, or `0` for 100%.
 - **Tools:** `P` pencil, `E` eraser, `A` airbrush. `[` and `]` change the size.
+- **Fill:** `F`, then tap an area to color it. Lines on every visible layer are its
+  edges, but only the selected layer changes. The area has to be closed.
+- **Shapes:** `R` rectangle, `O` ellipse, `C` curve. Drag the handles to change the
+  shape, or anywhere else to move it. It previews the selected brush, color and
+  size. Enter draws it and Esc cancels. Curves work like the curve guide below.
+- **Mask:** `M`, or Mask in the layer list, then draw, fill or use shapes to protect
+  parts of the sketch, and erase to uncover them. Tinted parts can't change on any
+  layer until the mask is turned off, inverted or cleared. It is never exported.
 - **Undo and redo:** Ctrl+Z and Ctrl+Shift+Z.
 - **Files:** Ctrl+S saves, Ctrl+Shift+S saves as a new file, Ctrl+O opens.
 - **Layers:** double-click a layer's name to rename it.

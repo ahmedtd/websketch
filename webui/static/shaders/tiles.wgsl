@@ -13,12 +13,22 @@ struct Stroke {
   color: vec4f,
   // 1 to remove what is below instead of covering it.
   erase: f32,
+  // What the sketch's mask does: 0 for nothing, 1 to protect what it covers, or 2
+  // to protect everything else.
+  protect: f32,
 }
 
 @group(0) @binding(0) var<uniform> stroke: Stroke;
 
-fn apply_stroke(below: vec4f, coverage: f32) -> vec4f {
-  let alpha = coverage * stroke.color.a;
+// mask_alpha is how much the sketch's mask covers the pixel.
+fn apply_stroke(below: vec4f, coverage: f32, mask_alpha: f32) -> vec4f {
+  var open = 1.0;
+  if (stroke.protect == 1.0) {
+    open = 1.0 - mask_alpha;
+  } else if (stroke.protect == 2.0) {
+    open = mask_alpha;
+  }
+  let alpha = coverage * stroke.color.a * open;
   let paint = vec4f(stroke.color.rgb, 1.0) * alpha * (1.0 - stroke.erase);
   return paint + below * (1.0 - alpha);
 }
@@ -28,11 +38,13 @@ fn apply_stroke(below: vec4f, coverage: f32) -> vec4f {
 
 @group(0) @binding(1) var tile: texture_2d<f32>;
 @group(0) @binding(2) var tile_mask: texture_2d<f32>;
+@group(0) @binding(9) var tile_protection: texture_2d<f32>;
 
 @fragment
 fn merge(@builtin(position) position: vec4f) -> @location(0) vec4f {
   let p = vec2i(position.xy);
-  let color = apply_stroke(textureLoad(tile, p, 0), textureLoad(tile_mask, p, 0).r);
+  let color = apply_stroke(textureLoad(tile, p, 0), textureLoad(tile_mask, p, 0).r,
+                           textureLoad(tile_protection, p, 0).a);
   if (color.a < 0.5 / 255.0) {
     discard;
   }
@@ -62,19 +74,20 @@ struct Sheet {
 @group(0) @binding(3) var<uniform> sheet: Sheet;
 @group(0) @binding(4) var tiles: texture_2d_array<f32>;
 @group(0) @binding(5) var masks: texture_2d_array<f32>;
+@group(0) @binding(10) var protections: texture_2d_array<f32>;
 
 struct PlacedTile {
   // Position on the sheet, in pixels.
   @location(0) origin: vec2f,
-  // Array layers of the tile and its mask.
-  @location(1) layers: vec2f,
+  // Array layers of the tile, the stroke's mask, and the sketch's mask.
+  @location(1) layers: vec3f,
   @location(2) opacity: f32,
 }
 
 struct TileVaryings {
   @builtin(position) position: vec4f,
   @location(0) @interpolate(flat) origin: vec2f,
-  @location(1) @interpolate(flat) layers: vec2f,
+  @location(1) @interpolate(flat) layers: vec3f,
   @location(2) @interpolate(flat) opacity: f32,
 }
 
@@ -91,7 +104,45 @@ fn composite(v: TileVaryings) -> @location(0) vec4f {
   let level = i32(sheet.level);
   let below = textureLoad(tiles, p, i32(v.layers.x), level);
   let coverage = textureLoad(masks, p, i32(v.layers.y), level).r;
-  return apply_stroke(below, coverage) * v.opacity;
+  let mask_alpha = textureLoad(protections, p, i32(v.layers.z), level).a;
+  return apply_stroke(below, coverage, mask_alpha) * v.opacity;
+}
+
+// tint: shows what the sketch's mask protects, with any stroke being added to it.
+
+const TINT = vec3f(0.85, 0.1, 0.45);
+
+struct TintedArea {
+  @location(0) origin: vec2f,
+  @location(1) size: vec2f,
+  // Array layers of the mask's tile and the stroke's mask.  Larger areas than a
+  // tile have blank ones.
+  @location(2) layers: vec2f,
+  // How strong the tint is, and 1 if the mask protects what it doesn't cover.
+  @location(3) strength_inverted: vec2f,
+}
+
+struct TintVaryings {
+  @builtin(position) position: vec4f,
+  @location(0) @interpolate(flat) origin: vec2f,
+  @location(1) @interpolate(flat) layers: vec2f,
+  @location(2) @interpolate(flat) strength_inverted: vec2f,
+}
+
+@vertex
+fn place_tint(@builtin(vertex_index) i: u32, area: TintedArea) -> TintVaryings {
+  let corner = vec2f(f32(i & 1u), f32(i >> 1u));
+  let ndc = (area.origin + corner * area.size) / sheet.size * 2.0 - 1.0;
+  return TintVaryings(vec4f(ndc.x, -ndc.y, 0.0, 1.0), area.origin, area.layers, area.strength_inverted);
+}
+
+@fragment
+fn tint(v: TintVaryings) -> @location(0) vec4f {
+  let p = min(vec2i(v.position.xy - v.origin), vec2i(i32(sheet.tile_size) - 1));
+  let level = i32(sheet.level);
+  let below = textureLoad(tiles, p, i32(v.layers.x), level);
+  let alpha = apply_stroke(below, textureLoad(masks, p, i32(v.layers.y), level).r, 0.0).a;
+  return vec4f(TINT, 1.0) * v.strength_inverted.x * mix(alpha, 1.0 - alpha, v.strength_inverted.y);
 }
 
 // present: stretches the sheet onto the screen.

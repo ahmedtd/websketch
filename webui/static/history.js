@@ -16,7 +16,8 @@
 
 export class History {
   // release is called with each tile that can no longer be brought back.
-  // maxTiles limits how many tiles are kept just for undoing.
+  // maxTiles limits how many tiles are kept just for undoing.  Solid tiles count
+  // for much less, since they hardly take any memory.
   constructor(release, maxTiles) {
     this.release = release;
     this.maxTiles = maxTiles;
@@ -27,11 +28,11 @@ export class History {
   push(entry) {
     this.clearUndone();
     this.done.push(entry);
-    let held = this.done.reduce((sum, e) => sum + tilesOnlyIn(e, 'before').length, 0);
+    let held = this.done.reduce((sum, e) => sum + weight(tilesOnlyIn(e, 'before')), 0);
     // Always allow undoing the latest change, however big.
     while (this.done.length > 1 && held > this.maxTiles) {
       const tiles = tilesOnlyIn(this.done.shift(), 'before');
-      held -= tiles.length;
+      held -= weight(tiles);
       tiles.forEach(this.release);
     }
   }
@@ -82,6 +83,8 @@ export class History {
     }
   }
 }
+
+const weight = tiles => tiles.reduce((sum, tile) => sum + (tile.color ? 0.001 : 1), 0);
 
 // tilesOnlyIn returns the tiles in one side of an entry that aren't in the
 // other.
