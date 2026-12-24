@@ -106,43 +106,66 @@ const LayerPanel = ({state, sketch}) => {
 
 const AUTOSAVE_TEXT = {off: 'Autosave off', pending: 'Autosaving…', saved: 'Autosaved', failed: 'Autosave failed'};
 
-const FileBar = ({state, sketch}) =>
-  e('section', {className: 'panel files', 'aria-label': 'File'},
-    e(Button, {label: 'New sketch', onClick: () => sketch.newSketch()}, 'New'),
-    e(Button, {label: 'Open a sketch (Ctrl+O)', onClick: () => sketch.open()}, 'Open'),
-    e(Button, {label: 'Save (Ctrl+S)', onClick: () => sketch.save()}, 'Save'),
-    e(Button, {label: 'Save as a new file (Ctrl+Shift+S)', onClick: () => sketch.save(true)}, 'Save as'),
-    e(Button, {label: 'Export part of the sketch as a JPEG', pressed: Boolean(state.exporting),
-               onClick: () => state.exporting ? sketch.cancelExport() : sketch.startExport()}, 'Export'),
-    e('span', {className: 'status'},
-      (state.fileName ? state.fileName + (state.unsaved ? ' (edited)' : '') + ' · ' : '') + AUTOSAVE_TEXT[state.autosave]));
-
-const ZoomBar = ({state, sketch}) =>
-  e('section', {className: 'panel zoom', 'aria-label': 'Zoom'},
-    e(Button, {label: 'Zoom out (−)', onClick: () => sketch.zoomOut()}, '−'),
-    e(Button, {label: 'Zoom to 100% (0)', onClick: () => sketch.zoomTo(1)}, percent(state.scale)),
-    e(Button, {label: 'Zoom in (+)', onClick: () => sketch.zoomIn()}, '+'));
-
-const GuidePanel = ({state, sketch}) => {
-  return e('section', {className: 'panel guides', 'aria-label': 'Guide'},
+const FileOptions = ({state, sketch, close}) => {
+  // These all lead to something else, so the menu gets out of the way.
+  const then = fn => () => {
+    close();
+    fn();
+  };
+  return e('section', {'aria-label': 'File'},
+           e('p', {className: 'status'},
+             (state.fileName ? state.fileName + (state.unsaved ? ' (edited)' : '') + ' · ' : '') + AUTOSAVE_TEXT[state.autosave]),
            e('div', {className: 'pair'},
-             e('select', {'aria-label': 'Guide', title: 'Guide', value: state.guide || '',
-                          onChange: ev => {
-                            sketch.setGuide(ev.target.value || null);
-                            ev.target.blur();
-                          }},
-               e('option', {value: ''}, 'No guide'),
-               Object.entries(GUIDE_KINDS).map(([id, {name}]) => e('option', {key: id, value: id}, name))),
-             !state.guide ? null : e(React.Fragment, {},
-               e(Button, {label: 'Keep strokes on the guide (S)', pressed: state.snap,
-                          onClick: () => sketch.toggleSnap()}, 'Snap'),
-               e(Button, {label: 'Move the guide by dragging its points (G)', pressed: state.adjustGuide,
-                          onClick: () => sketch.toggleAdjustGuide()}, 'Adjust'),
-               e(Button, {label: 'Bring the guide back into view', onClick: () => sketch.centerGuide()}, 'Center'))),
+             e(Button, {label: 'New sketch', onClick: then(() => sketch.newSketch())}, 'New'),
+             e(Button, {label: 'Open a sketch (Ctrl+O)', onClick: then(() => sketch.open())}, 'Open')),
+           e('div', {className: 'pair'},
+             e(Button, {label: 'Save (Ctrl+S)', onClick: then(() => sketch.save())}, 'Save'),
+             e(Button, {label: 'Save as a new file (Ctrl+Shift+S)', onClick: then(() => sketch.save(true))}, 'Save as')),
+           e(Button, {label: 'Export part of the sketch as a JPEG', onClick: then(() => sketch.startExport())},
+             'Export JPEG'));
+};
+
+const ZoomOptions = ({state, sketch}) =>
+  e('section', {'aria-label': 'Zoom'},
+    e('h2', {}, 'Zoom'),
+    e('div', {className: 'pair'},
+      e(Button, {label: 'Zoom out (−)', onClick: () => sketch.zoomOut()}, '−'),
+      e(Button, {label: 'Zoom to 100% (0)', onClick: () => sketch.zoomTo(1)}, percent(state.scale)),
+      e(Button, {label: 'Zoom in (+)', onClick: () => sketch.zoomIn()}, '+')));
+
+const GuideOptions = ({state, sketch}) => {
+  return e('section', {'aria-label': 'Guide'},
+           e('h2', {}, 'Guide'),
+           e('select', {'aria-label': 'Guide', title: 'Guide', value: state.guide || '',
+                        onChange: ev => {
+                          sketch.setGuide(ev.target.value || null);
+                          ev.target.blur();
+                        }},
+             e('option', {value: ''}, 'No guide'),
+             Object.entries(GUIDE_KINDS).map(([id, {name}]) => e('option', {key: id, value: id}, name))),
+           !state.guide ? null : e('div', {className: 'pair'},
+             e(Button, {label: 'Keep strokes on the guide (S)', pressed: state.snap,
+                        onClick: () => sketch.toggleSnap()}, 'Snap'),
+             e(Button, {label: 'Move the guide by dragging its points (G)', pressed: state.adjustGuide,
+                        onClick: () => sketch.toggleAdjustGuide()}, 'Adjust'),
+             e(Button, {label: 'Bring the guide back into view', onClick: () => sketch.centerGuide()}, 'Center')),
            state.guide !== 'bezier' ? null : e('div', {className: 'pair'},
              e(Button, {label: 'Remove the selected point (Delete)', disabled: !state.canRemovePoint,
                         onClick: () => sketch.removePoint()}, 'Remove point'),
              e(Button, {label: 'Go back to a simple curve', onClick: () => sketch.startPathOver()}, 'Start over')));
+};
+
+// Menu holds everything that isn't needed all the time.
+const Menu = ({open, setOpen, ...props}) => {
+  const close = () => setOpen(false);
+  return e(React.Fragment, {},
+           // Pressing the canvas closes the menu, without leaving a mark.
+           open ? e('div', {className: 'menu-backdrop', onPointerDown: close}) : null,
+           e('div', {className: 'panel menu-button'},
+             e(Button, {label: 'Menu', 'aria-expanded': open, 'aria-controls': 'menu', onClick: () => setOpen(!open)},
+               '☰ Menu')),
+           open ? e('div', {id: 'menu', className: 'panel menu'},
+                    e(FileOptions, {...props, close}), e(GuideOptions, props), e(ZoomOptions, props)) : null);
 };
 
 const ExportPanel = ({state, sketch}) => {
@@ -210,6 +233,7 @@ const App = () => {
   const [sketch, setSketch] = React.useState(null);
   const [state, setState] = React.useState(null);
   const [error, setError] = React.useState('');
+  const [menuOpen, setMenuOpen] = React.useState(false);
 
   React.useEffect(() => {
     let running = null;
@@ -237,13 +261,15 @@ const App = () => {
     }
     const onKeyDown = ev => {
       const typing = ev.target.matches && ev.target.matches('input[type=text], select');
-      if (!typing && shortcut(ev, sketch)) {
+      if (menuOpen && ev.key === 'Escape') {
+        setMenuOpen(false);
+      } else if (!typing && shortcut(ev, sketch)) {
         ev.preventDefault();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [sketch]);
+  }, [sketch, menuOpen]);
 
   const fatal = error || (state && state.fatal);
   const ready = sketch && state && !fatal;
@@ -254,8 +280,9 @@ const App = () => {
            e('div', {ref: selectionRef, className: 'selection', hidden: true}),
            e('div', {ref: cursorRef, className: 'brush-cursor', hidden: true}),
            ready ? e('div', {inert: state.busy ? '' : undefined},
-                     e(FileBar, props), e(ToolPanel, props), e(LayerPanel, props), e(ZoomBar, props),
-                     e(state.exporting ? ExportPanel : GuidePanel, props)) : null,
+                     e(ToolPanel, props), e(LayerPanel, props),
+                     state.exporting ? e(ExportPanel, props) : e(Menu, {open: menuOpen, setOpen: setMenuOpen, ...props})) :
+             null,
            e('div', {className: 'messages', role: 'status'},
              state && state.busy ? e('p', {}, state.busy) : null,
              ready && state.message ? e('p', {}, state.message, ' ',

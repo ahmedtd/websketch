@@ -28,6 +28,8 @@ deploy can mix old and new files.
 
 ## Controls
 
+Files, export, guides and zoom are in the menu at the top right.
+
 - **Draw:** pen, or the main mouse button. Fingers never draw. The eraser end of
   a pen always erases.
 - **Move:** hold a pen barrel button, the middle or right mouse button, or the
@@ -37,7 +39,7 @@ deploy can mix old and new files.
 - **Undo and redo:** Ctrl+Z and Ctrl+Shift+Z.
 - **Files:** Ctrl+S saves, Ctrl+Shift+S saves as a new file, Ctrl+O opens.
 - **Layers:** double-click a layer's name to rename it.
-- **Guides:** pick one at the bottom of the window. `S` turns snapping on and off:
+- **Guides:** pick one in the menu. `S` turns snapping on and off:
   strokes then follow the shape, or whichever perspective line is closest to the
   way the pen has gone. `G` turns on and off dragging the guide's points; turn it
   off to start a stroke right on top of one. The arrow on one- and two-point
