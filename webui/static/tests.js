@@ -9,7 +9,7 @@ import {exportJPEG, exportSize, renderRegion} from './export-jpeg.js';
 import {openGPU} from './gpu.js';
 import {clipLine} from './guide-overlay.js';
 import {Guides, linesFrom, shapeOf} from './guides.js';
-import {tiltOf} from './input.js';
+import {attachInput, tiltOf} from './input.js';
 import {readHeader, readSketch, writeSketch} from './sketch-file.js';
 import {Spray} from './spray.js';
 import {StrokePath} from './stroke-path.js';
@@ -290,6 +290,72 @@ test('both ways that browsers report tilt agree', () => {
   near(tiltOf({tiltX: 60, tiltY: 0}), tiltOf({altitudeAngle: Math.PI / 6, azimuthAngle: 0}));
   near(tiltOf({tiltX: 0, tiltY: -45}), tiltOf({altitudeAngle: Math.PI / 4, azimuthAngle: 3 * Math.PI / 2}));
   near(tiltOf({}), [0, 0]);
+});
+
+test('fingers move the view, but a palm’s touches are undone', () => {
+  const canvas = document.createElement('canvas');
+  Object.assign(canvas, {width: 400, height: 400, setPointerCapture: () => {}});
+  Object.assign(canvas.style, {position: 'fixed', left: 0, top: 0, width: '400px', height: '400px'});
+  document.body.append(canvas);
+  let at = 0;
+  let strokes = 0;
+  const nothing = () => {};
+  const detach = attachInput(canvas, {
+    hover: nothing, grab: () => false, extendStroke: nothing, endStroke: nothing, cancelStroke: nothing, zoomBy: nothing,
+    beginStroke: () => { strokes++; },
+    // Screens with fractional scales make for tiny rounding errors.
+    panBy: dx => { at = Math.round((at + dx) * 1000) / 1000; },
+    rememberView: () => {
+      const before = at;
+      return () => { at = before; };
+    },
+  });
+  let now = 10000;
+  const send = (type, pointerType, pointerId, x, after = 10) => {
+    now += after;
+    const ev = new PointerEvent('pointer' + type, {pointerType, pointerId, clientX: x, clientY: 100, cancelable: true});
+    Object.defineProperty(ev, 'timeStamp', {value: now});
+    canvas.dispatchEvent(ev);
+  };
+  const drag = id => [100, 105, 120, 140].forEach((x, i) => send(i === 0 ? 'down' : 'move', 'touch', id, x));
+
+  drag(1);
+  send('up', 'touch', 1, 140);
+  equal(at, 20, 'after dragging one finger, past the slop');
+  send('down', 'touch', 2, 100);
+  send('move', 'touch', 2, 106);
+  send('up', 'touch', 2, 106);
+  equal(at, 20, 'after a small wobble');
+
+  drag(3);
+  equal(at, 40, 'while a palm slides');
+  send('cancel', 'touch', 3, 140);
+  equal(at, 20, 'after the device rejects the palm');
+
+  drag(4);
+  drag(5);
+  send('move', 'pen', 9, 200);
+  equal(at, 20, 'after the pen comes near');
+  send('move', 'touch', 4, 300);
+  send('down', 'pen', 9, 200);
+  send('move', 'touch', 5, 300);
+  send('up', 'pen', 9, 200);
+  send('up', 'touch', 4, 300);
+  drag(6);
+  equal([at, strokes], [20, 1], 'after drawing with a palm down');
+  send('up', 'touch', 6, 140);
+
+  now += 1000;  // Until fingers count again after using the pen.
+  drag(7);
+  now += 1000;
+  drag(8);
+  now += 1000;
+  const panned = at;
+  check(panned !== 20, 'fingers no longer move the view');
+  send('move', 'pen', 9, 200);
+  equal(at, panned, 'when the pen comes near after a long gesture');
+  detach();
+  canvas.remove();
 });
 
 test('the eraser removes marks, with a soft edge, from one layer only', async () => {

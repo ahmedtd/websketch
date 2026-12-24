@@ -11,6 +11,13 @@ import {samplesOf} from './pointer-stats.js';
 // hand holding it.
 const PALM_MS = 500;
 
+// A palm often lands just before the pen comes near.  If touches turn out to be a
+// palm this soon after they began, whatever they did to the view is undone.
+const PALM_FIRST_MS = 1500;
+
+// How far fingers move before the view does, in CSS pixels.
+const TOUCH_SLOP = 8;
+
 // The button number of the eraser end of a pen.
 const ERASER_BUTTON = 5;
 
@@ -33,6 +40,7 @@ export function tiltOf(ev) {
 //     whether there is something to grab there
 //   grab(x, y), which returns whether it did, then dragTo(x, y) and drop()
 //   panBy(dx, dy), zoomBy(factor, x, y)
+//   rememberView(), which returns a function that puts the view back
 // with positions in canvas pixels.  It returns a function that stops listening.
 export function attachInput(canvas, actions) {
   let drawing = null;           // The id of the pointer that is drawing.
@@ -40,6 +48,9 @@ export function attachInput(canvas, actions) {
   let canGrab = false;          // Whether the pointer is over something to grab.
   let panning = null;           // {id, x, y} of the pointer that is panning.
   const touches = new Map();    // {x, y}, by pointer id.
+  // {time, start, moving, undo} of the touches, from the first one down to the last
+  // one up.  start is the gesture before it moved, and undo is from rememberView.
+  let touching = null;
   let spaceHeld = false;
   let lastPenTime = -Infinity;
 
@@ -53,12 +64,32 @@ export function attachInput(canvas, actions) {
     canvas.style.cursor = panning || dragging !== null ? 'grabbing' : spaceHeld || canGrab ? 'grab' : 'crosshair';
   };
 
+  // rejectPalm ignores the current touches until they lift.
+  const rejectPalm = ev => {
+    if (touches.size > 0 && ev.timeStamp - touching.time < PALM_FIRST_MS && touching.moving) {
+      touching.undo();
+    }
+    touches.clear();
+  };
+
+  const penSeen = ev => {
+    if (ev.pointerType === 'pen') {
+      lastPenTime = ev.timeStamp;
+      rejectPalm(ev);
+    }
+  };
+
   const down = ev => {
     ev.preventDefault();
+    penSeen(ev);
     if (ev.pointerType === 'touch') {
       if (drawing === null && dragging === null && ev.timeStamp - lastPenTime > PALM_MS) {
         canvas.setPointerCapture(ev.pointerId);
+        if (touches.size === 0) {
+          touching = {time: ev.timeStamp, moving: false, undo: actions.rememberView()};
+        }
         touches.set(ev.pointerId, position(ev));
+        touching.start = gesture(touches);
       }
       return;
     }
@@ -84,9 +115,7 @@ export function attachInput(canvas, actions) {
   };
 
   const move = ev => {
-    if (ev.pointerType === 'pen') {
-      lastPenTime = ev.timeStamp;
-    }
+    penSeen(ev);
     if (ev.pointerType !== 'touch') {
       const {x, y} = position(ev);
       canGrab = actions.hover(x, y);
@@ -109,6 +138,12 @@ export function attachInput(canvas, actions) {
       const before = gesture(touches);
       touches.set(ev.pointerId, position(ev));
       const after = gesture(touches);
+      if (!touching.moving) {
+        const {start} = touching;
+        const moved = Math.max(Math.hypot(after.x - start.x, after.y - start.y), Math.abs(after.spread - start.spread));
+        touching.moving = moved * canvas.clientWidth / canvas.width >= TOUCH_SLOP;
+        return;
+      }
       actions.panBy(after.x - before.x, after.y - before.y);
       if (before.spread > 0 && after.spread > 0) {
         actions.zoomBy(after.spread / before.spread, after.x, after.y);
@@ -117,7 +152,14 @@ export function attachInput(canvas, actions) {
   };
 
   const finish = ev => {
+    if (ev.type === 'pointercancel' && touches.has(ev.pointerId)) {
+      rejectPalm(ev);  // The device decided that it was one.
+    }
+    penSeen(ev);
     touches.delete(ev.pointerId);
+    if (touches.size > 0) {
+      touching.start = gesture(touches);
+    }
     if (ev.pointerId === drawing) {
       drawing = null;
       if (ev.type === 'pointercancel') {

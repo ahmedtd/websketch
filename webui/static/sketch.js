@@ -514,6 +514,14 @@ export class Sketch {
         this.redraw();
       },
       zoomBy: (factor, x, y) => this.zoomTo(view.scale * factor, x, y),
+      rememberView: () => {
+        const {x, y, scale} = view;
+        return () => {
+          Object.assign(view, {x, y, scale});
+          this.redraw();
+          this.emit();
+        };
+      },
     };
   }
 
