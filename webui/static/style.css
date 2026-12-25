@@ -69,6 +69,27 @@ button { font: inherit; min-height: 44px; padding: 0 16px; }
 .menu .pair button { padding: 0 6px; }
 .bottom { left: 50%; bottom: 12px; translate: -50% 0; width: 260px; flex-direction: column; }
 .bottom select { font: inherit; min-height: 36px; }
+
+/* The timeline, and the other panels making room for it. */
+.timeline { left: 12px; right: 12px; bottom: 12px; height: 124px; flex-direction: column; }
+.animating .bottom { bottom: 148px; }
+.animating .tools { max-height: calc(100% - 160px); }
+.animating .layers, .animating .menu { max-height: calc(100% - 228px); }
+.timeline-controls { display: flex; align-items: center; gap: 6px; overflow-x: auto; flex: none; white-space: nowrap; }
+.timeline-controls label { display: flex; align-items: center; gap: 6px; min-height: 40px; padding: 0 6px; }
+.timeline-controls input { width: 22px; height: 22px; margin: 0; }
+.timeline-controls .count { min-width: 8em; text-align: center; font-variant-numeric: tabular-nums; }
+.track-scroll { overflow-x: auto; overflow-y: hidden; flex: 1; touch-action: pan-x; }
+/* A line at the start of each place, which are 28px wide. */
+.track { position: relative; height: 100%;
+         background: repeating-linear-gradient(to right, color-mix(in srgb, GrayText 45%, transparent) 0 1px, transparent 1px 28px); }
+.track .place { position: absolute; top: 0; width: 28px; line-height: 40px; text-align: center; font-size: 11px;
+                color: GrayText; pointer-events: none; }
+.track .hold { position: absolute; top: 12px; height: 16px; pointer-events: none;
+               background: color-mix(in srgb, Canvas 75%, light-dark(#1f5fbf, #8ab4f8)); }
+.panel .track .frame { position: absolute; top: 0; width: 28px; min-height: 40px; padding: 0; font-size: 12px; touch-action: none;
+                       border: 1px solid GrayText; }
+.layers .animated { float: right; font-size: 11px; line-height: 21px; }
 .messages { position: fixed; left: 50%; top: 16px; translate: -50% 0; max-width: min(32em, 90%); pointer-events: none; }
 .messages p { pointer-events: auto; margin: 0 0 8px; padding: 10px 14px; border-radius: 8px; background: CanvasText; color: Canvas; }
 /* Don't flash a message for something quick. */

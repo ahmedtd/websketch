@@ -5,7 +5,7 @@
 // single transaction, so a crash part way leaves the previous one intact.
 
 import {gzip} from './compress.js';
-import {TILES_PER_BATCH, batches, loadSketch} from './sketch-file.js';
+import {TILES_PER_BATCH, batches, describeLayers, describeTimeline, loadSketch} from './sketch-file.js';
 
 const DELAY_MS = 1000;
 
@@ -174,8 +174,8 @@ export class Autosave {
       view: {x: view.x, y: view.y, scale: view.scale},
       guides: structuredClone(this.guides.toJSON()),
       activeLayer: engine.layers.indexOf(engine.activeLayer),
-      layers: engine.layers.map(({name, visible, opacity, tiles}) =>
-        ({name, visible, opacity, tiles: describe(tiles)})),
+      layers: describeLayers(engine, describe),
+      timeline: describeTimeline(engine),
       mask: {visible: engine.mask.visible, inverted: engine.mask.inverted, tiles: describe(engine.mask.tiles)},
     };
 

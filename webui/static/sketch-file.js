@@ -8,7 +8,7 @@
 //
 //   {
 //     "format": "websketch",
-//     "version": 2,
+//     "version": 3,
 //     "tileSize": 256,
 //     "pixelFormat": "rgba8-premultiplied",
 //     "encoding": "gzip",
@@ -22,7 +22,8 @@
 //       "name": "Layer 1", "visible": true, "opacity": 1,
 //       "tiles": [{"x": -1, "y": 0, "offsets": [0, 1234]}, {"x": 0, "y": 0, "color": [255, 0, 0, 255]}]
 //     }],
-//     "mask": {"visible": true, "inverted": false, "tiles": []}
+//     "mask": {"visible": true, "inverted": false, "tiles": []},
+//     "timeline": {"frames": [0, 4], "active": 1, "onion": {"previous": true, "next": false}}
 //   }
 //
 // Layers are listed from the bottom up.  Tile (x, y) covers the pixels from
@@ -32,20 +33,26 @@
 // color, premultiplied, in every pixel.
 //
 // The mask has tiles like a layer's, of which only the alpha matters; see newMask
-// in engine.js.  Version 1 is the same, but without colors or a mask.
+// in engine.js.
+//
+// The timeline lists the places of its frames, in order.  Animated layers have
+// "drawings" instead of "tiles", which is a list of tiles for each frame.
+//
+// Version 2 is the same, but without a timeline.  Version 1 has no colors or mask
+// either.
 //
 // The guides are described in guides.js, and the points of curves in
 // bezier-path.js.  Older files don't have them.
 
 import {gunzip, gzip} from './compress.js';
-import {newLayer, newMask} from './engine.js';
+import {newFrame, newLayer, newMask, newTimeline, validPlace} from './engine.js';
 import {validGuides} from './guides.js';
 import {TILE_SIZE, tileKey} from './tiles.js';
 import {MAX_SCALE, MIN_SCALE} from './view.js';
 
 const FIXED = {
   format: 'websketch',
-  version: 2,
+  version: 3,
   tileSize: TILE_SIZE,
   pixelFormat: 'rgba8-premultiplied',
   encoding: 'gzip',
@@ -65,11 +72,23 @@ export function* batches(list, size) {
   }
 }
 
+// describeLayers returns the engine's layers as in the header, with describe(tiles)
+// for each Map of tiles.
+export function describeLayers(engine, describe) {
+  return engine.layers.map(({name, visible, opacity, tiles, drawings}) =>
+    drawings ? {name, visible, opacity, drawings: engine.frames.map(({id}) => describe(drawings.get(id)))} :
+      {name, visible, opacity, tiles: describe(tiles)});
+}
+
+export function describeTimeline(engine) {
+  return {frames: engine.frames.map(({at}) => at), active: engine.frameIndex(), onion: {...engine.onion}};
+}
+
 // writeSketch resolves to a Blob holding the engine's sketch as it is now, even
 // if drawing continues meanwhile.
 export function writeSketch(engine, view, guides) {
-  const layers = engine.layers.map(({name, visible, opacity, tiles}) =>
-    ({name, visible, opacity, tiles: Array.from(tiles.values())}));
+  const layers = describeLayers(engine, tiles => Array.from(tiles.values()));
+  const timeline = describeTimeline(engine);
   const activeLayer = engine.layers.indexOf(engine.activeLayer);
   const {visible, inverted} = engine.mask;
   const maskTiles = Array.from(engine.mask.tiles.values());
@@ -95,12 +114,21 @@ export function writeSketch(engine, view, guides) {
     };
     const headerLayers = [];
     for (const layer of layers) {
-      headerLayers.push({...layer, tiles: await writeTiles(layer.tiles)});
+      if (layer.drawings) {
+        const drawings = [];
+        for (const drawing of layer.drawings) {
+          drawings.push(await writeTiles(drawing));
+        }
+        headerLayers.push({...layer, drawings});
+      } else {
+        headerLayers.push({...layer, tiles: await writeTiles(layer.tiles)});
+      }
     }
     const mask = {visible, inverted, tiles: await writeTiles(maskTiles)};
 
     const header = new TextEncoder().encode(
-        JSON.stringify({...FIXED, view: {x, y, scale}, guides: savedGuides, activeLayer, layers: headerLayers, mask}));
+        JSON.stringify({...FIXED, view: {x, y, scale}, guides: savedGuides, activeLayer, layers: headerLayers, mask,
+                        timeline}));
     const length = new DataView(new ArrayBuffer(8));
     length.setBigUint64(0, BigInt(header.length), true);
     return new Blob([length.buffer, header, ...data], {type: 'application/x-websketch'});
@@ -124,14 +152,14 @@ export async function readHeader(blob) {
     require(false, 'its header isn’t JSON');
   }
   require(header && header.format === FIXED.format, 'its header doesn’t say it is one');
-  if (header.version !== 1 && header.version !== FIXED.version) {
+  if (![1, 2, FIXED.version].includes(header.version)) {
     throw new Error(`This file uses version ${header.version} of the format, which this version of Websketch can’t read`);
   }
   for (const field of ['tileSize', 'pixelFormat', 'encoding']) {
     require(header[field] === FIXED[field], `unknown ${field}`);
   }
 
-  const {view, guides, layers, activeLayer, mask} = header;
+  const {view, guides, layers, activeLayer, mask, timeline} = header;
   require(view && Number.isFinite(view.x) && Number.isFinite(view.y) &&
           view.scale >= MIN_SCALE && view.scale <= MAX_SCALE, 'bad view');
   require(guides === undefined || validGuides(guides), 'bad guides');
@@ -160,10 +188,23 @@ export async function readHeader(blob) {
               'a tile’s data is missing');
     }
   };
+  if (timeline !== undefined) {
+    const {frames, active, onion} = timeline || {};
+    require(Array.isArray(frames) && frames.length > 0 && frames.every(validPlace) &&
+            frames.every((at, i) => i === 0 || at > frames[i - 1]) &&
+            Number.isInteger(active) && active >= 0 && active < frames.length &&
+            onion && typeof onion.previous === 'boolean' && typeof onion.next === 'boolean', 'bad timeline');
+  }
   for (const layer of layers) {
     require(layer && typeof layer.name === 'string' && typeof layer.visible === 'boolean' &&
             layer.opacity >= 0 && layer.opacity <= 1, 'bad layer');
-    checkTiles(layer.tiles);
+    if (layer.drawings !== undefined) {
+      require(timeline && Array.isArray(layer.drawings) && layer.drawings.length === timeline.frames.length,
+              'bad drawings');
+      layer.drawings.forEach(checkTiles);
+    } else {
+      checkTiles(layer.tiles);
+    }
   }
   if (mask !== undefined) {
     require(mask && typeof mask.visible === 'boolean' && typeof mask.inverted === 'boolean', 'bad mask');
@@ -183,14 +224,30 @@ export async function readSketch(engine, blob) {
 
 // loadSketch replaces the engine's sketch with one described as in a file's
 // header.  getData resolves to a Blob of a tile's compressed pixels.
-export async function loadSketch(engine, {layers, activeLayer, mask}, getData) {
+export async function loadSketch(engine, {layers, activeLayer, mask, timeline}, getData) {
   const loaded = layers.map(({name, visible, opacity}) => Object.assign(newLayer(name), {visible, opacity}));
   const loadedMask = newMask();
   if (mask) {
     Object.assign(loadedMask, {visible: mask.visible, inverted: mask.inverted});
   }
+  const loadedTimeline = newTimeline();
+  if (timeline) {
+    const frames = timeline.frames.map(newFrame);
+    Object.assign(loadedTimeline, {frames, activeFrame: frames[timeline.active].id, onion: {...timeline.onion}});
+  }
+  // Each Map to fill, with the tiles to put there.
+  const work = [[loadedMask.tiles, mask ? mask.tiles : []]];
+  loaded.forEach((layer, i) => {
+    const {tiles, drawings} = layers[i];
+    if (drawings) {
+      layer.drawings = new Map(loadedTimeline.frames.map(({id}) => [id, new Map()]));
+      Array.from(layer.drawings.values()).forEach((drawing, j) => work.push([drawing, drawings[j]]));
+    } else {
+      work.push([layer.tiles, tiles]);
+    }
+  });
   try {
-    for (const [layer, tiles] of [...loaded.map((each, i) => [each, layers[i].tiles]), [loadedMask, mask ? mask.tiles : []]]) {
+    for (const [drawing, tiles] of work) {
       for (const batch of batches(tiles, TILES_PER_BATCH)) {
         const sources = await Promise.all(batch.map(async tile => ({
           x: tile.x,
@@ -200,7 +257,7 @@ export async function loadSketch(engine, {layers, activeLayer, mask}, getData) {
           pixels: tile.color ? null : await gunzip(await getData(tile), TILE_BYTES),
         })));
         for (const tile of engine.createTiles(sources)) {
-          layer.tiles.set(tileKey(tile.x, tile.y), tile);
+          drawing.set(tileKey(tile.x, tile.y), tile);
         }
       }
     }
@@ -208,5 +265,5 @@ export async function loadSketch(engine, {layers, activeLayer, mask}, getData) {
     engine.discardLayers([...loaded, loadedMask]);
     throw err;
   }
-  engine.replaceSketch(loaded, loaded[activeLayer], loadedMask);
+  engine.replaceSketch(loaded, loaded[activeLayer], loadedMask, loadedTimeline);
 }

@@ -5,7 +5,7 @@
 // and merged into the layer's tiles when it ends.
 
 import {loadShader} from './gpu.js';
-import {History} from './history.js';
+import {History, drawingsOf} from './history.js';
 import {Spray} from './spray.js';
 import {StrokePath} from './stroke-path.js';
 import {LEVELS, TILE_SIZE, TilePool, tileKey, tileRange} from './tiles.js';
@@ -141,6 +141,10 @@ export class Engine {
     // added, removed or moved.
     this.layers = [newLayer('Layer 1')];
     this.activeLayer = this.layers[0];
+    // The timeline, which every animated layer shares: {id, at} in order, where at
+    // is a whole number.  Each frame shows until the next one.  There is always at
+    // least one.  Like layers, this list is replaced, not modified.
+    Object.assign(this, newTimeline());  // frames, activeFrame and onion.
     this.mask = newMask();
     this.editingMask = false;  // Whether strokes change the mask, not a layer.
     this.solids = new Map();   // {slot, uses} shared by the solid tiles of a color.
@@ -251,10 +255,10 @@ export class Engine {
     if (changes.length === 0) {
       return false;
     }
-    this.history.push({kind: 'tiles', layer: target, changes});
+    this.history.push(this.tilesEntry(target, changes));
     if (visibleCounts) {
       const tiles = changes.slice(0, queries.count).map(change => change.after);
-      this.dropEmptyTiles(target, tiles, visibleCounts, queries);
+      this.dropEmptyTiles(target.tiles, tiles, visibleCounts, queries);
     }
     return true;
   }
@@ -269,8 +273,8 @@ export class Engine {
   }
 
   // dropEmptyTiles frees the tiles that were erased completely, once the GPU has
-  // said which those are.
-  async dropEmptyTiles(layer, tiles, {resolved, readable}, queries) {
+  // said which those are.  drawing is the Map that they are in.
+  async dropEmptyTiles(drawing, tiles, {resolved, readable}, queries) {
     try {
       await readable.mapAsync(GPUMapMode.READ);
     } catch (err) {
@@ -283,8 +287,8 @@ export class Engine {
         return;
       }
       const key = tileKey(tile.x, tile.y);
-      if (layer.tiles.get(key) === tile) {
-        layer.tiles.delete(key);
+      if (drawing.get(key) === tile) {
+        drawing.delete(key);
       }
       this.history.forget(tile);
       this.releaseTile(tile);
@@ -413,30 +417,58 @@ export class Engine {
       return true;
     }
     if (entry.kind === 'layers') {
-      ({layers: this.layers, activeLayer: this.activeLayer} = entry[side]);
+      this.restoreStructure(entry[side]);
       return true;
     }
-    for (const change of entry.changes) {
-      if (change[side]) {
-        entry.layer.tiles.set(change.key, change[side]);
-      } else {
-        entry.layer.tiles.delete(change.key);
-      }
-    }
     // Show where the change happened.
+    if (entry.frame) {
+      this.selectFrame(entry.frame);
+    }
     if (entry.layer !== this.mask) {
       this.activeLayer = entry.layer;
     }
+    for (const change of entry.changes) {
+      if (change[side]) {
+        entry.drawing.set(change.key, change[side]);
+      } else {
+        entry.drawing.delete(change.key);
+      }
+    }
     return true;
+  }
+
+  // tilesEntry returns a history entry for changes to a layer's current drawing.
+  tilesEntry(layer, changes) {
+    return {kind: 'tiles', layer, drawing: layer.tiles, frame: layer.drawings ? this.activeFrame : null, changes};
+  }
+
+  // structure returns which layers, frames and drawings there are.
+  structure() {
+    const {layers, activeLayer, frames, activeFrame} = this;
+    return {layers, activeLayer, frames, activeFrame,
+            contents: layers.map(({tiles, drawings}) => ({tiles, drawings}))};
+  }
+
+  restoreStructure({layers, activeLayer, frames, activeFrame, contents}) {
+    layers.forEach((layer, i) => Object.assign(layer, contents[i]));
+    // Stay on the same frame, unless the timeline is different.
+    const frame = frames === this.frames ? this.activeFrame : activeFrame;
+    Object.assign(this, {layers, activeLayer, frames});
+    this.selectFrame(frame);
+  }
+
+  // restructure makes an undoable change to the layers and frames.  fn must replace
+  // lists and Maps of drawings, not modify them.
+  restructure(fn) {
+    const before = this.structure();
+    fn();
+    this.history.push({kind: 'layers', before, after: this.structure()});
   }
 
   // Layers.
 
   setLayers(layers, activeLayer) {
-    const before = {layers: this.layers, activeLayer: this.activeLayer};
-    this.layers = layers;
-    this.activeLayer = activeLayer;
-    this.history.push({kind: 'layers', before, after: {layers, activeLayer}});
+    this.restructure(() => Object.assign(this, {layers, activeLayer}));
   }
 
   // addLayer adds a layer above the active one.
@@ -489,9 +521,111 @@ export class Engine {
     this.setLayers(layers, this.activeLayer);
   }
 
+  // Animation.
+
+  // selectFrame shows a frame's drawing on every animated layer.
+  selectFrame(id) {
+    this.activeFrame = id;
+    for (const layer of this.layers) {
+      if (layer.drawings) {
+        layer.tiles = layer.drawings.get(id);
+      }
+    }
+  }
+
+  frameIndex() {
+    return this.frames.findIndex(({id}) => id === this.activeFrame);
+  }
+
+  // setAnimated gives a layer a drawing for each frame, or only one.  Either way it
+  // keeps the drawing that is showing now.
+  setAnimated(layer, animated) {
+    if (animated === Boolean(layer.drawings)) {
+      return false;
+    }
+    this.restructure(() => {
+      layer.drawings = !animated ? null : new Map(this.frames.map(({id}) =>
+        [id, id === this.activeFrame ? layer.tiles : new Map()]));
+    });
+    return true;
+  }
+
+  // changeFrames replaces the list of frames.  Every animated layer gets empty
+  // drawings for new ones, and loses its drawings for missing ones.
+  changeFrames(frames, activeFrame) {
+    this.restructure(() => {
+      this.frames = frames.toSorted((a, b) => a.at - b.at);
+      for (const layer of this.layers) {
+        if (layer.drawings) {
+          layer.drawings = new Map(this.frames.map(({id}) => [id, layer.drawings.get(id) || new Map()]));
+        }
+      }
+      this.selectFrame(activeFrame);
+    });
+  }
+
+  // addFrame puts a frame at a free place on the timeline and selects it.
+  addFrame(at) {
+    if (!validPlace(at) || this.frames.some(frame => frame.at === at)) {
+      return false;
+    }
+    const frame = newFrame(at);
+    this.changeFrames([...this.frames, frame], frame.id);
+    return true;
+  }
+
+  // insertFrame adds a frame right after the active one, and selects it.  If that
+  // place is taken, later frames move along.
+  insertFrame() {
+    const at = this.frames[this.frameIndex()].at + 1;
+    const taken = this.frames.some(frame => frame.at === at);
+    const frames = this.frames.map(each => taken && each.at >= at ? {...each, at: each.at + 1} : each);
+    if (!validPlace(at) || !frames.every(each => validPlace(each.at))) {
+      return false;
+    }
+    const frame = newFrame(at);
+    this.changeFrames([...frames, frame], frame.id);
+    return true;
+  }
+
+  // deleteFrame deletes the active frame, unless it is the only one.
+  deleteFrame() {
+    if (this.frames.length === 1) {
+      return false;
+    }
+    const index = this.frameIndex();
+    const frames = this.frames.toSpliced(index, 1);
+    this.changeFrames(frames, frames[Math.max(0, index - 1)].id);
+    return true;
+  }
+
+  // moveFrame moves a frame to a free place on the timeline.
+  moveFrame(id, at) {
+    if (!validPlace(at) || this.frames.some(frame => frame.at === at)) {
+      return false;
+    }
+    this.changeFrames(this.frames.map(frame => frame.id === id ? {id, at} : frame), this.activeFrame);
+    return true;
+  }
+
+  // withOnion returns the layers to show while drawing.  If the active layer is
+  // animated, onion says whether its drawings for the previous and next frames
+  // show faintly below it.
+  withOnion(strength) {
+    const {activeLayer, frames, onion} = this;
+    const index = this.frameIndex();
+    const near = [onion.previous && frames[index - 1], onion.next && frames[index + 1]].filter(Boolean);
+    if (!activeLayer.drawings || near.length === 0) {
+      return this.layers;
+    }
+    const skins = near.map(({id}) =>
+      ({...activeLayer, tiles: activeLayer.drawings.get(id), opacity: activeLayer.opacity * strength}));
+    return this.layers.toSpliced(this.layers.indexOf(activeLayer), 0, ...skins);
+  }
+
   // replaceSketch discards everything, including the undo history, and shows
-  // layers instead.
-  replaceSketch(layers, activeLayer, mask = newMask()) {
+  // layers instead.  timeline is {frames, activeFrame, onion}, if any are animated.
+  replaceSketch(layers, activeLayer, mask = newMask(), timeline = newTimeline()) {
     this.cancelStroke();
     this.history.clear();
     this.discardLayers([...this.layers, this.mask]);
@@ -499,12 +633,16 @@ export class Engine {
     this.activeLayer = activeLayer;
     this.mask = mask;
     this.editingMask = false;
+    Object.assign(this, timeline);
+    this.selectFrame(this.activeFrame);
   }
 
   discardLayers(layers) {
     for (const layer of layers) {
-      for (const tile of layer.tiles.values()) {
-        this.releaseTile(tile);
+      for (const drawing of drawingsOf(layer)) {
+        for (const tile of drawing.values()) {
+          this.releaseTile(tile);
+        }
       }
     }
   }
@@ -521,7 +659,7 @@ export class Engine {
     if (changes.length === 0) {
       return false;
     }
-    const entry = {kind: 'tiles', layer, changes};
+    const entry = this.tilesEntry(layer, changes);
     this.apply(entry, 'after');
     this.history.push(entry);
     return true;
@@ -883,10 +1021,25 @@ export class Engine {
   }
 }
 
-// newLayer returns an empty layer.  Its tiles are by tileKey.
+// newLayer returns an empty layer.  Its tiles are by tileKey.  An animated layer also
+// has drawings, a Map from each frame's id to the tiles to show then.
 export function newLayer(name) {
-  return {id: crypto.randomUUID(), name, visible: true, opacity: 1, tiles: new Map()};
+  return {id: crypto.randomUUID(), name, visible: true, opacity: 1, tiles: new Map(), drawings: null};
 }
+
+export function newFrame(at) {
+  return {id: crypto.randomUUID(), at};
+}
+
+export function newTimeline() {
+  const frame = newFrame(0);
+  return {frames: [frame], activeFrame: frame.id, onion: {previous: false, next: false}};
+}
+
+// The timeline has this many places for frames.
+export const TIMELINE_LENGTH = 10000;
+
+export const validPlace = at => Number.isInteger(at) && at >= 0 && at < TIMELINE_LENGTH;
 
 // newMask returns an empty mask.  It is like a layer, but only the alpha of its
 // tiles matters.  It protects what it covers from strokes, or if inverted, what it

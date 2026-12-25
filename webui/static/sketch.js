@@ -12,7 +12,7 @@ import {openGPU} from './gpu.js';
 import {attachInput} from './input.js';
 import {GuideOverlay, grabPoints, handleAt} from './guide-overlay.js';
 import {Guides} from './guides.js';
-import {History} from './history.js';
+import {History, drawingsOf} from './history.js';
 import {readSketch, writeSketch} from './sketch-file.js';
 import {watchForUpdates} from './updates.js';
 import {View} from './view.js';
@@ -37,6 +37,9 @@ const PICK_LINE_AFTER = 8;
 // How strongly to tint what the mask protects, while editing it and otherwise.
 const EDITING_TINT = 0.5;
 const TINT = 0.2;
+
+// How strongly to show the previous and next frames, compared to the current one.
+const ONION_SKIN = 0.3;
 
 export class Sketch {
   // start runs a sketch on a canvas.  cursor, selection, and the <svg>s guideLayer
@@ -139,7 +142,7 @@ export class Sketch {
     this.emit();
     const restored = await this.autosave.start();
     // Only the browser's own copy of a restored sketch is known to exist.
-    this.unsaved = restored && this.engine.layers.some(layer => layer.tiles.size > 0);
+    this.unsaved = restored && this.engine.layers.flatMap(drawingsOf).some(tiles => tiles.size > 0);
     this.busy = '';
     this.detachInput = attachInput(canvas, this.inputActions());
     this.onBeforeUnload = ev => {
@@ -206,7 +209,11 @@ export class Sketch {
       scale: this.view.scale,
       canUndo: history.done.length > 0,
       canRedo: history.undone.length > 0,
-      layers: engine.layers.map(({id, name, visible, opacity}) => ({id, name, visible, opacity})),
+      layers: engine.layers.map(({id, name, visible, opacity, drawings}) =>
+        ({id, name, visible, opacity, animated: drawings !== null})),
+      frames: engine.frames,
+      activeFrame: engine.activeFrame,
+      onion: {...engine.onion},
       activeLayer: engine.activeLayer.id,
       autosave: this.autosaveStatus,
       fileName: this.saveTarget ? this.saveTarget.name : '',
@@ -268,7 +275,8 @@ export class Sketch {
     }
     const {visible, inverted} = engine.mask;
     engine.draw(this.context.getCurrentTexture().createView(), canvas.width, canvas.height, view,
-                {tint: !visible ? 0 : engine.editingMask ? EDITING_TINT : TINT, inverted});
+                {layers: this.exporting ? engine.layers : engine.withOnion(ONION_SKIN),
+                 tint: !visible ? 0 : engine.editingMask ? EDITING_TINT : TINT, inverted});
     this.placeCursor();
     this.placeSelection();
     this.placeGuide();
@@ -900,6 +908,49 @@ export class Sketch {
 
   finishUpdate() {
     this.engine.finishUpdate();
+  }
+
+  // Animation.  The frames are shared by every animated layer.
+
+  toggleAnimated() {
+    const {engine} = this;
+    this.edit(() => engine.setAnimated(engine.activeLayer, !engine.activeLayer.drawings));
+  }
+
+  selectFrame(id) {
+    this.edit(() => this.engine.selectFrame(id));
+  }
+
+  // stepFrame selects the next frame (1) or the previous one (-1).
+  stepFrame(by) {
+    const {engine} = this;
+    const frame = engine.frames[engine.frameIndex() + by];
+    if (frame && engine.activeLayer.drawings) {
+      this.selectFrame(frame.id);
+    }
+  }
+
+  addFrame(at) {
+    this.edit(() => this.engine.addFrame(at));
+  }
+
+  insertFrame() {
+    this.edit(() => this.engine.insertFrame());
+  }
+
+  deleteFrame() {
+    this.edit(() => this.engine.deleteFrame());
+  }
+
+  moveFrame(id, at) {
+    this.edit(() => this.engine.moveFrame(id, at));
+  }
+
+  // setOnion chooses whether to show the 'previous' or 'next' frame faintly.
+  setOnion(which, shown) {
+    this.edit(() => {
+      this.engine.onion = {...this.engine.onion, [which]: shown};
+    });
   }
 
   // Files.

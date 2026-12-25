@@ -48,6 +48,12 @@ Files, export, guides and zoom are in the menu at the top right.
 - **Undo and redo:** Ctrl+Z and Ctrl+Shift+Z.
 - **Files:** Ctrl+S saves, Ctrl+Shift+S saves as a new file, Ctrl+O opens.
 - **Layers:** double-click a layer's name to rename it.
+- **Animation:** turn on `Animated` for a layer to give it a drawing for each frame.
+  The timeline then shows while that layer is selected. Tap an empty place to add
+  a frame, tap a frame to select it, or drag it to another time. `,` and `.` go to
+  the previous and next frame. Every animated layer shares the same frames, so
+  adding, moving or deleting one affects them all. Onion-skinning shows the
+  selected layer's previous and next drawings faintly, but never in exports.
 - **Guides:** pick one in the menu. `S` turns snapping on and off:
   strokes then follow the shape, or whichever perspective line is closest to the
   way the pen has gone. `G` turns on and off dragging the guide's points; turn it

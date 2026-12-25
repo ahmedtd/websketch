@@ -4,6 +4,7 @@ import {TOOLS} from './brushes.js';
 import {exportSize} from './export-jpeg.js';
 import {GUIDE_KINDS} from './guides.js';
 import {Sketch} from './sketch.js';
+import {TimelinePanel} from './timeline.js';
 
 const e = React.createElement;
 
@@ -101,7 +102,8 @@ const LayerRow = ({layer, active, sketch}) => {
            name === null ?
              e(Button, {label: `${layer.name} (double-click to rename)`, pressed: active,
                         onClick: () => active || sketch.selectLayer(layer.id),
-                        onDoubleClick: () => setName(layer.name)}, layer.name) :
+                        onDoubleClick: () => setName(layer.name)},
+               layer.name, layer.animated ? e('span', {className: 'animated', title: 'Animated'}, '▶') : null) :
              e('input', {type: 'text', value: name, autoFocus: true, 'aria-label': 'Layer name', maxLength: 100,
                          onFocus: ev => ev.target.select(),
                          onChange: ev => setName(ev.target.value),
@@ -152,7 +154,10 @@ const LayerOptions = ({state, active, index, sketch}) => {
              e(Button, {label: 'Move the layer up', disabled: index === state.layers.length - 1,
                         onClick: () => sketch.moveLayer(1)}, 'Up'),
              e(Button, {label: 'Move the layer down', disabled: index === 0,
-                        onClick: () => sketch.moveLayer(-1)}, 'Down')));
+                        onClick: () => sketch.moveLayer(-1)}, 'Down')),
+           e(Button, {label: active.animated ? 'Keep only the current frame’s drawing' :
+                        'Give the layer a drawing for each frame', pressed: active.animated,
+                      onClick: () => sketch.toggleAnimated()}, 'Animated'));
 };
 
 const AUTOSAVE_TEXT = {off: 'Autosave off', pending: 'Autosaving…', saved: 'Autosaved', failed: 'Autosave failed'};
@@ -274,6 +279,8 @@ function shortcut(ev, sketch) {
   case 's': sketch.toggleSnap(); return true;
   case 'g': sketch.toggleAdjustGuide(); return true;
   case 'delete': case 'backspace': sketch.removePoint(); return true;
+  case ',': sketch.stepFrame(-1); return true;
+  case '.': sketch.stepFrame(1); return true;
   case 'm': sketch.editMask(!sketch.engine.editingMask); return true;
   case 'enter':
     if (sketch.shape && ev.target === document.body) {
@@ -344,14 +351,16 @@ const App = () => {
   const fatal = error || (state && state.fatal);
   const ready = sketch && state && !fatal;
   const props = {state, sketch};
+  const animating = ready && !state.editingMask && state.layers.find(({id}) => id === state.activeLayer).animated;
   return e(React.Fragment, {},
            e('canvas', {ref: canvasRef, className: 'sketch-canvas'}),
            e('svg', {ref: guideRef, className: 'guide-layer', 'aria-hidden': true}),
            e('svg', {ref: shapeRef, className: 'guide-layer shape', 'aria-hidden': true}),
            e('div', {ref: selectionRef, className: 'selection', hidden: true}),
            e('div', {ref: cursorRef, className: 'brush-cursor', hidden: true}),
-           ready ? e('div', {inert: state.busy ? '' : undefined},
+           ready ? e('div', {inert: state.busy ? '' : undefined, className: animating ? 'animating' : ''},
                      e(ToolPanel, props), e(LayerPanel, props),
+                     animating ? e(TimelinePanel, {...props, Button}) : null,
                      state.shape ? e(ShapePanel, props) : null,
                      state.exporting ? e(ExportPanel, props) : e(Menu, {open: menuOpen, setOpen: setMenuOpen, ...props})) :
              null,

@@ -972,6 +972,193 @@ test('the tint shows exactly what is protected', async () => {
   }
 });
 
+// drawAt draws a short line in the tile n places from the origin.
+function drawAt(engine, n) {
+  drawLine(engine, [[n * TILE_SIZE + 100, 100], [n * TILE_SIZE + 150, 100]]);
+  engine.endStroke();
+}
+
+const placesOf = tiles => Array.from(tiles.keys()).sort();
+
+test('animated layers have a drawing for each frame, and share the frames', async () => {
+  const engine = await Engine.create(device, FORMAT);
+  const [sketch] = engine.layers;
+  drawAt(engine, 0);
+  engine.setAnimated(sketch, true);
+  engine.addFrame(5);
+  equal([sketch.tiles.size, engine.frames.map(({at}) => at)], [0, [0, 5]], 'a new frame');
+  drawAt(engine, 1);
+  engine.addLayer('Paint');
+  const paint = engine.activeLayer;
+  engine.setAnimated(paint, true);
+  drawAt(engine, 2);
+  const [first, second] = engine.frames;
+  engine.selectFrame(first.id);
+  equal([placesOf(sketch.tiles), placesOf(paint.tiles)], [['0,0'], []], 'first frame');
+  engine.selectFrame(second.id);
+  equal([placesOf(sketch.tiles), placesOf(paint.tiles)], [['1,0'], ['2,0']], 'second frame');
+
+  // A frame's drawings move with it, on every layer.
+  check(engine.moveFrame(first.id, 9), 'not moved');
+  equal([engine.frames.map(({at}) => at), engine.frameIndex()], [[5, 9], 0], 'moved past the other');
+  check(!engine.moveFrame(first.id, 5) && !engine.addFrame(5) && !engine.addFrame(-1), 'took an occupied place');
+  engine.selectFrame(first.id);
+  equal(placesOf(sketch.tiles), ['0,0'], 'moved drawing');
+  engine.undo();
+
+  // Inserting makes room only if it has to.
+  engine.selectFrame(first.id);
+  engine.insertFrame();
+  equal(engine.frames.map(({at}) => at), [0, 1, 5], 'inserted');
+  engine.selectFrame(first.id);
+  engine.insertFrame();
+  equal([engine.frames.map(({at}) => at), engine.frameIndex()], [[0, 1, 2, 6], 1], 'inserted again');
+});
+
+test('undo goes back to the frame that changed, and brings back deleted ones', async () => {
+  const engine = await Engine.create(device, FORMAT);
+  const [layer] = engine.layers;
+  engine.setAnimated(layer, true);
+  drawAt(engine, 0);
+  const first = engine.activeFrame;
+  engine.addFrame(3);
+  const second = engine.activeFrame;
+  drawAt(engine, 1);
+  engine.selectFrame(first);
+  engine.undo();
+  equal([engine.activeFrame === second, layer.tiles.size], [true, 0], 'undid the other frame');
+  engine.redo();
+  engine.deleteFrame();
+  equal([engine.frames.length, placesOf(layer.tiles)], [1, ['0,0']], 'deleted');
+  check(!engine.deleteFrame(), 'deleted the last frame');
+  engine.undo();
+  equal([engine.frames.length, engine.activeFrame === second, placesOf(layer.tiles)], [2, true, ['1,0']], 'brought back');
+  engine.setAnimated(layer, false);
+  equal([layer.drawings, placesOf(layer.tiles)], [null, ['1,0']], 'keeps what is showing');
+  engine.undo();
+  engine.selectFrame(first);
+  equal(placesOf(layer.tiles), ['0,0'], 'other drawings are back');
+});
+
+test('frames’ memory is all accounted for, whatever is undone', async () => {
+  const engine = await Engine.create(device, FORMAT);
+  const {history, tilePool} = engine;
+  const used = () => tilePool.pages.length * 64 - tilePool.free.length - 1;
+  // Each tile that can still be reached, once.
+  const reachable = () => {
+    const tiles = new Set();
+    const addAll = layers => layers.forEach(({tiles: only, drawings}) =>
+      (drawings ? Array.from(drawings.values()) : [only]).forEach(each => each.forEach(tile => tiles.add(tile))));
+    addAll(engine.layers);
+    for (const entry of [...history.done, ...history.undone]) {
+      if (entry.kind === 'tiles') {
+        entry.changes.forEach(({before, after}) => [before, after].forEach(tile => tile && tiles.add(tile)));
+      } else if (entry.kind === 'layers') {
+        addAll([...entry.before.contents, ...entry.after.contents]);
+      }
+    }
+    return tiles;
+  };
+  let seed = 7;
+  const random = n => {
+    seed = seed * 48271 % 2147483647;
+    return seed % n;
+  };
+  history.maxTiles = 6;
+  for (let i = 0; i < 400; i++) {
+    [
+      () => drawAt(engine, random(3)),
+      () => drawAt(engine, random(3)),
+      () => engine.addFrame(random(12)),
+      () => engine.deleteFrame(),
+      () => engine.moveFrame(engine.activeFrame, random(12)),
+      () => engine.selectFrame(engine.frames[random(engine.frames.length)].id),
+      () => engine.setAnimated(engine.activeLayer, random(4) > 0),
+      () => engine.layers.length < 4 && engine.addLayer('More'),
+      () => engine.deleteLayer(),
+      () => engine.undo(),
+      () => engine.undo(),
+      () => engine.redo(),
+    ][random(12)]();
+    const tiles = reachable();
+    check(!Array.from(tiles).some(tile => tile.released), `step ${i} freed a tile in use`);
+    equal(used(), tiles.size, `tiles in use at step ${i}`);
+    for (const {tiles: now, drawings} of engine.layers) {
+      check(!drawings || (drawings.size === engine.frames.length && now === drawings.get(engine.activeFrame)),
+            `wrong drawing at step ${i}`);
+    }
+  }
+  engine.replaceSketch([newLayer('A')], null);
+  equal(used(), 0, 'after starting over');
+});
+
+test('onion skins show the frames before and after, faintly', async () => {
+  const engine = await Engine.create(device, FORMAT);
+  engine.setAnimated(engine.activeLayer, true);
+  for (const n of [0, 1, 2]) {
+    engine.addFrame(n);
+    engine.selectFrame(engine.frames[n].id);
+    drawAt(engine, n);
+  }
+  engine.selectFrame(engine.frames[1].id);
+  for (const [previous, next] of [[false, false], [true, false], [false, true], [true, true]]) {
+    engine.onion = {previous, next};
+    const texture = device.createTexture({size: [800, 200], format: FORMAT,
+                                          usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC});
+    engine.draw(texture.createView(), 800, 200, new View(), {layers: engine.withOnion(0.3)});
+    const buffer = device.createBuffer({size: 3328 * 200, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ});
+    const encoder = device.createCommandEncoder();
+    encoder.copyTextureToBuffer({texture}, {buffer, bytesPerRow: 3328}, [800, 200]);
+    device.queue.submit([encoder.finish()]);
+    await buffer.mapAsync(GPUMapMode.READ);
+    const bytes = new Uint8Array(buffer.getMappedRange());
+    const dark = [0, 1, 2].map(n => 255 - bytes[100 * 3328 + (n * TILE_SIZE + 125) * 4]);
+    const faint = 0.3 * dark[1];
+    check(dark[1] > 200 && Math.abs(dark[0] - (previous ? faint : 0)) <= 2 && Math.abs(dark[2] - (next ? faint : 0)) <= 2,
+          `darkness ${dark}, previous ${previous}, next ${next}`);
+  }
+  // They aren't part of the picture.
+  const {dark} = await screenshot(engine, new View(), 800, 200);
+  equal([dark(125, 100), dark(2 * TILE_SIZE + 125, 100)], [0, 0], 'without onion skins');
+});
+
+test('animation is saved, in files and by autosave', async () => {
+  const engine = await Engine.create(device, FORMAT);
+  drawAt(engine, 0);
+  engine.addLayer('Moving');
+  engine.setAnimated(engine.activeLayer, true);
+  drawAt(engine, 1);
+  engine.addFrame(4);
+  drawAt(engine, 2);
+  drawAt(engine, 3);
+  engine.addFrame(9);
+  engine.selectFrame(engine.frames[1].id);
+  engine.onion = {previous: true, next: false};
+  const describe = ({layers, frames, onion, frameIndex}, each) => ({
+    layers: layers.map(({tiles, drawings}) => [placesOf(tiles), drawings && Array.from(drawings.values(), placesOf)]),
+    frames: frames.map(({at}) => at), onion, active: each.frameIndex(),
+  });
+  const want = describe(engine, engine);
+  equal([want.frames, want.layers[1][1], want.active], [[0, 4, 9], [['1,0'], ['2,0', '3,0'], []], 1], 'before saving');
+
+  const file = await writeSketch(engine, new View(), new Guides());
+  const opened = await Engine.create(device, FORMAT);
+  await readSketch(opened, file);
+  equal(describe(opened, opened), want, 'opened');
+
+  const name = 'test-' + crypto.randomUUID();
+  const saver = new Autosave(engine, new View(), new Guides(), () => {}, name);
+  await saver.start();
+  await saver.save();
+  const restored = await Engine.create(device, FORMAT);
+  const loader = new Autosave(restored, new View(), new Guides(), () => {}, name);
+  loader.database = saver.database;
+  await loader.restore();
+  equal(describe(restored, restored), want, 'restored');
+  saver.database.close();
+  indexedDB.deleteDatabase(name);
+});
+
 test('files from before there were masks still open', async () => {
   const engine = await Engine.create(device, FORMAT);
   drawLine(engine, [[50, 50], [400, 90]]);
@@ -979,6 +1166,7 @@ test('files from before there were masks still open', async () => {
   const file = await writeSketch(engine, new View(), new Guides());
   const {header, dataStart} = await readHeader(file);
   delete header.mask;
+  delete header.timeline;
   const old = new TextEncoder().encode(JSON.stringify({...header, version: 1}));
   const length = new DataView(new ArrayBuffer(8));
   length.setBigUint64(0, BigInt(old.length), true);
@@ -1077,7 +1265,10 @@ test('damaged files are refused, and leave the sketch alone', async () => {
     'huge header length': new Blob([new Uint8Array(8).fill(255), good.subarray(8)]),
     'damaged tile': new Blob([damaged]),
     'not a sketch': new Blob(['x'.repeat(5000)]),
-    'newer version': withHeader(h => { h.version = 3; }),
+    'too few drawings': withHeader(h => { h.layers[0].drawings = []; }),
+    'frames out of order': withHeader(h => { h.timeline.frames = [3, 1]; }),
+    'missing frame': withHeader(h => { h.timeline.active = 5; }),
+    'newer version': withHeader(h => { h.version = 4; }),
     'other tile size': withHeader(h => { h.tileSize = 128; }),
     'no layers': withHeader(h => { h.layers = []; }),
     'bad active layer': withHeader(h => { h.activeLayer = 9; }),

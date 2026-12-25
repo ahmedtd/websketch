@@ -2,10 +2,11 @@
 //
 // Tiles are never modified, only replaced, so undoing is a matter of putting
 // the old ones back.  An entry is one of:
-//   {kind: 'tiles', layer, changes: [{key, before, after}]}
-//     where before and after are tiles, or null
+//   {kind: 'tiles', layer, drawing, frame, changes: [{key, before, after}]}
+//     where before and after are tiles, or null.  drawing is the Map they are in,
+//     and frame is its frame's id if the layer is animated
 //   {kind: 'layers', before, after}
-//     where before and after are {layers, activeLayer}
+//     where before and after are what the engine's structure method returns
 //   {kind: 'properties', layer, before, after}
 //     where before and after have the same few of a layer's name, visible and
 //     opacity
@@ -13,6 +14,11 @@
 //     for changes outside the engine, where restore(before) undoes them
 //
 // Entries own the tiles that only they can bring back.
+
+// drawingsOf returns every Map of tiles that a layer has; see newLayer in engine.js.
+export function drawingsOf({tiles, drawings}) {
+  return drawings ? Array.from(drawings.values()) : [tiles];
+}
 
 export class History {
   // release is called with each tile that can no longer be brought back.
@@ -95,7 +101,7 @@ function tilesOnlyIn(entry, side) {
   if (entry.kind === 'properties' || entry.kind === 'other') {
     return [];
   }
-  const other = entry[side === 'before' ? 'after' : 'before'];
-  return entry[side].layers.filter(layer => !other.layers.includes(layer))
-      .flatMap(layer => Array.from(layer.tiles.values()));
+  const others = new Set(entry[side === 'before' ? 'after' : 'before'].contents.flatMap(drawingsOf));
+  return entry[side].contents.flatMap(drawingsOf).filter(drawing => !others.has(drawing))
+      .flatMap(drawing => Array.from(drawing.values()));
 }
