@@ -29,7 +29,7 @@ Go server leaves the list empty, so it always serves the current files.
 
 ## Controls
 
-Files, export, guides and zoom are in the menu at the top right.
+Files, export, reference images, guides and zoom are in the menu at the top right.
 
 - **Draw:** pen, or the main mouse button. Fingers never draw. The eraser end of
   a pen always erases.
@@ -45,6 +45,10 @@ Files, export, guides and zoom are in the menu at the top right.
 - **Mask:** `M`, or Mask in the layer list, then draw, fill or use shapes to protect
   parts of the sketch, and erase to uncover them. Tinted parts can't change on any
   layer until the mask is turned off, inverted or cleared. It is never exported.
+- **Reference images:** Add them from the menu, paste them, or drop them on the page.
+  Drag one to move it, or a corner to scale it, and Delete removes it. `Done` goes
+  back to drawing, and `I` or `Adjust` in the menu comes back to them. They sit behind
+  every layer and are saved with the sketch, but never appear in exports.
 - **Undo and redo:** Ctrl+Z and Ctrl+Shift+Z.
 - **Files:** Ctrl+S saves, Ctrl+Shift+S saves as a new file, Ctrl+O opens.
 - **Layers:** double-click a layer's name to rename it.

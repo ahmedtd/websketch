@@ -1,11 +1,11 @@
 // Keeps a copy of the sketch in the browser's own storage, so that it survives
 // a crash or a closed tab.
 //
-// Only tiles that changed since the last save are written.  Each save is a
+// Only tiles and images that changed since the last save are written.  Each save is a
 // single transaction, so a crash part way leaves the previous one intact.
 
 import {gzip} from './compress.js';
-import {TILES_PER_BATCH, batches, describeLayers, describeTimeline, loadSketch} from './sketch-file.js';
+import {TILES_PER_BATCH, batches, describeImage, describeLayers, describeTimeline, loadSketch} from './sketch-file.js';
 
 const DELAY_MS = 1000;
 
@@ -17,7 +17,7 @@ const promised = request => new Promise((resolve, reject) => {
 function openDatabase(name) {
   const request = indexedDB.open(name, 1);
   request.onupgradeneeded = () => {
-    request.result.createObjectStore('tiles');   // Blobs, by tile id.
+    request.result.createObjectStore('tiles');   // Blobs, by tile or image id.
     request.result.createObjectStore('sketch');  // One object, at 'current'.
   };
   return promised(request);
@@ -41,10 +41,11 @@ export class Autosave {
   //   'saved'    everything is saved
   //   'failed'   the last save failed
   // and a message for the user, if there is one.
-  constructor(engine, view, guides, onStatus, name = 'websketch') {
+  constructor(engine, view, guides, references, onStatus, name = 'websketch') {
     this.engine = engine;
     this.view = view;
     this.guides = guides;
+    this.references = references;
     this.onStatus = onStatus;
     this.name = name;
     this.database = null;
@@ -100,7 +101,7 @@ export class Autosave {
     if (!sketch) {
       return false;
     }
-    await loadSketch(this.engine, sketch, async ({id}) => {
+    const images = await loadSketch(this.engine, sketch, async ({id}) => {
       const blob = await promised(this.database.transaction('tiles').objectStore('tiles').get(id));
       if (!blob) {
         throw new Error('part of it is missing');
@@ -109,6 +110,7 @@ export class Autosave {
     });
     Object.assign(this.view, sketch.view);
     this.guides.load(sketch.guides);
+    this.references.load(images);
     return true;
   }
 
@@ -170,6 +172,7 @@ export class Autosave {
       list.filter(tile => !tile.color).forEach(tile => all.push(tile));
       return list.map(({id, x, y, color}) => color ? {id, x, y, color} : {id, x, y});
     };
+    const images = this.references.list;
     const sketch = {
       view: {x: view.x, y: view.y, scale: view.scale},
       guides: structuredClone(this.guides.toJSON()),
@@ -177,6 +180,7 @@ export class Autosave {
       layers: describeLayers(engine, describe),
       timeline: describeTimeline(engine),
       mask: {visible: engine.mask.visible, inverted: engine.mask.inverted, tiles: describe(engine.mask.tiles)},
+      images: images.map(image => ({id: image.id, ...describeImage(image)})),
     };
 
     return engine.holdTiles(async () => {
@@ -185,7 +189,12 @@ export class Autosave {
         const compressed = await Promise.all((await engine.readTiles(batch)).map(gzip));
         batch.forEach((tile, i) => added.push([tile.id, new Blob([compressed[i]])]));
       }
-      const current = new Set(all.map(tile => tile.id));
+      for (const {id, blob} of images) {
+        if (!this.savedTiles.has(id)) {
+          added.push([id, blob]);
+        }
+      }
+      const current = new Set([...all, ...images].map(({id}) => id));
 
       const transaction = database.transaction(['sketch', 'tiles'], 'readwrite');
       const done = new Promise((resolve, reject) => {

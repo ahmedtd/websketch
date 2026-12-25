@@ -751,8 +751,9 @@ export class Engine {
   // draw shows the part of the sketch seen through view on target, a texture
   // view of width by height pixels.  tint shows the mask, if set, with that
   // strength from 0 to 1.  inverted says whether to tint what it doesn't cover.
+  // Without paper, what the layers don't cover is transparent instead of white.
   draw(target, width, height, view,
-       {present = this.pipelines.present, layers = this.layers, tint = 0, inverted = false} = {}) {
+       {present = this.pipelines.present, layers = this.layers, tint = 0, inverted = false, paper = true} = {}) {
     const encoder = this.device.createCommandEncoder();
     const level = Math.min(LEVELS - 1, Math.max(0, Math.round(-Math.log2(view.scale))));
     const reduction = 2 ** level;
@@ -791,7 +792,7 @@ export class Engine {
     const buffer = this.placedTileBuffer.fill(batches.flatMap(batch => batch.numbers));
 
     const pass = encoder.beginRenderPass({colorAttachments: [
-      {view: this.sheet.createView(), clearValue: PAPER, loadOp: 'clear', storeOp: 'store'},
+      {view: this.sheet.createView(), clearValue: paper ? PAPER : [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store'},
     ]});
     pass.setPipeline(this.pipelines.composite);
     pass.setScissorRect(0, 0, usedWidth, usedHeight);

@@ -48,6 +48,19 @@ function download(blob, name) {
   setTimeout(() => URL.revokeObjectURL(link.href), 60000);
 }
 
+// pickPictures asks for pictures to add, and resolves to a list of files.
+export function pickPictures() {
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = 'image/*';
+  input.multiple = true;
+  return new Promise(resolve => {
+    input.onchange = () => resolve(Array.from(input.files));
+    input.oncancel = () => resolve([]);
+    input.click();
+  });
+}
+
 // pickSketch asks for a sketch to open, and resolves to {file, target}, or null.
 // target is null if the browser can't save back to the same file.
 export async function pickSketch() {

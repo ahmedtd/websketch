@@ -27,6 +27,11 @@ button { font: inherit; min-height: 44px; padding: 0 16px; }
 .guide-handle { fill: #0a7ea4; stroke: #fff; stroke-width: 2; }
 .guide-handle.selected { fill: #c2571a; }
 .guide-handle.control { fill: #fff; stroke: #c2571a; }
+/* Shown through the canvas, which is only transparent when there are images. */
+.image-layer { position: fixed; inset: 0; overflow: hidden; background: #fff; }
+.image-layer img { position: absolute; left: 0; top: 0; max-width: none; transform-origin: 0 0; pointer-events: none; }
+.image-frame { position: fixed; left: 0; top: 0; pointer-events: none; outline: 1.25px solid #0a7ea4; box-shadow: 0 0 0 2.5px #fffc; }
+.image-frame span { position: absolute; width: 18px; height: 18px; translate: -50% -50%; background: #0a7ea4; border: 2px solid #fff; }
 [hidden] { display: none !important; }
 
 .panel { position: fixed; display: flex; gap: 6px; padding: 8px; border-radius: 10px; background: Canvas; color: CanvasText;

@@ -7,12 +7,13 @@ import {TOOLS, makeBrush, parseColor} from './brushes.js';
 import {Engine, newLayer} from './engine.js';
 import {exportJPEG} from './export-jpeg.js';
 import {fill} from './fill.js';
-import {FILE_TYPES, pickSaveTarget, pickSketch} from './files.js';
+import {FILE_TYPES, pickPictures, pickSaveTarget, pickSketch} from './files.js';
 import {openGPU} from './gpu.js';
 import {attachInput} from './input.js';
 import {GuideOverlay, grabPoints, handleAt} from './guide-overlay.js';
 import {Guides} from './guides.js';
 import {History, drawingsOf} from './history.js';
+import {ReferenceView, References, cornersOf, importPicture, placeIn, scaledBy} from './references.js';
 import {readSketch, writeSketch} from './sketch-file.js';
 import {watchForUpdates} from './updates.js';
 import {View} from './view.js';
@@ -41,33 +42,45 @@ const TINT = 0.2;
 // How strongly to show the previous and next frames, compared to the current one.
 const ONION_SKIN = 0.3;
 
+// How far apart to put images that are added together, in CSS pixels.
+const IMAGE_SPACING = 32;
+
 export class Sketch {
-  // start runs a sketch on a canvas.  cursor, selection, and the <svg>s guideLayer
-  // and shapeLayer are elements to place over it.  onChange is called with a new state for the UI whenever it
-  // changes; see currentState.
-  static async start(canvas, cursor, selection, guideLayer, shapeLayer, onChange) {
+  // start runs a sketch.  elements has the canvas, and what to place around it:
+  // imageLayer goes behind it, and cursor, selection, imageFrame, and the <svg>s
+  // guideLayer and shapeLayer go over it.  onChange is called with a new state for
+  // the UI whenever it changes; see currentState.
+  static async start(elements, onChange) {
     const {device} = await openGPU();
     const format = navigator.gpu.getPreferredCanvasFormat();
     const engine = await Engine.create(device, format);
-    const sketch = new Sketch(canvas, cursor, selection, guideLayer, shapeLayer, onChange, device, engine);
-    await sketch.run(format);
+    const sketch = new Sketch(elements, onChange, device, format, engine);
+    await sketch.run();
     return sketch;
   }
 
-  constructor(canvas, cursor, selection, guideLayer, shapeLayer, onChange, device, engine) {
+  constructor({canvas, cursor, selection, imageLayer, imageFrame, guideLayer, shapeLayer}, onChange, device, format,
+              engine) {
     this.canvas = canvas;
     this.cursor = cursor;
     this.selection = selection;
+    this.referenceView = new ReferenceView(imageLayer, imageFrame);
     this.guideOverlay = new GuideOverlay(guideLayer);
     this.shapeOverlay = new GuideOverlay(shapeLayer);
     this.onChange = onChange;
     this.device = device;
+    this.format = format;
     this.engine = engine;
     this.context = canvas.getContext('webgpu');
+    this.seeThrough = null;    // Whether the canvas shows what is behind it.
     this.view = new View();
     this.stopped = false;
     this.frame = 0;
     this.pointer = null;       // Where the pen or mouse is, in canvas pixels.
+
+    this.references = new References();
+    this.adjustingImages = false;  // Whether the pen moves reference images instead of drawing.
+    this.opacityChange = null;     // The history entry for the image opacity being chosen.
 
     this.guides = new Guides();
     // {guides, history, stale} while placing a shape.  guides holds the shape, and
@@ -79,7 +92,9 @@ export class Sketch {
     this.fillAt = null;        // Where the pen went down, in world coordinates, to fill.
     this.adjustGuide = true;   // Whether the guide's points can be moved.
     this.follower = null;      // What keeps the current stroke on the guide.
-    // {target, dx, dy, before, extending}, while moving one of grabPoints.
+    // {target, dx, dy, before, extending}, while moving one of grabPoints.  Or
+    // {image, corner, x, y, before}, while moving a reference image, or scaling it
+    // by a corner, where before is the list of them.
     this.dragged = null;
     this.held = null;          // The samples of a stroke that might be a tap on the path.
     this.press = null;         // {x, y, moved} of the press on the guide, in canvas pixels.
@@ -100,7 +115,7 @@ export class Sketch {
     this.saveTarget = null;    // The file to save to, from pickSaveTarget.
     this.unsaved = false;      // Whether there are changes not in a file.
     this.exporting = null;     // {rect}, while choosing what to export.
-    this.autosave = new Autosave(engine, this.view, this.guides, (status, message) => {
+    this.autosave = new Autosave(engine, this.view, this.guides, this.references, (status, message) => {
       this.autosaveStatus = status;
       if (message) {
         this.message = message;
@@ -109,7 +124,7 @@ export class Sketch {
     });
   }
 
-  async run(format) {
+  async run() {
     const {device, canvas} = this;
     device.lost.then(info => {
       if (!this.stopped) {
@@ -123,7 +138,7 @@ export class Sketch {
           'The GPU is out of memory, so recent marks may be missing. Save your sketch and reload.' :
           'Something went wrong while drawing: ' + error.message);
     });
-    this.context.configure({device, format, alphaMode: 'opaque'});
+    this.setSeeThrough(false);
 
     // Until the canvas has its size, positions on it mean nothing.
     await new Promise(resolve => {
@@ -142,7 +157,8 @@ export class Sketch {
     this.emit();
     const restored = await this.autosave.start();
     // Only the browser's own copy of a restored sketch is known to exist.
-    this.unsaved = restored && this.engine.layers.flatMap(drawingsOf).some(tiles => tiles.size > 0);
+    this.unsaved = restored && (this.references.list.length > 0 ||
+        this.engine.layers.flatMap(drawingsOf).some(tiles => tiles.size > 0));
     this.busy = '';
     this.detachInput = attachInput(canvas, this.inputActions());
     this.onBeforeUnload = ev => {
@@ -190,13 +206,14 @@ export class Sketch {
 
   // canAdjust returns whether there is something with points to move.
   canAdjust() {
-    return Boolean(this.editing.current) && (this.shape !== null || this.adjustGuide) && !this.exporting && !this.busy;
+    return Boolean(this.editing.current) && (this.shape !== null || this.adjustGuide) && !this.adjustingImages &&
+        !this.exporting && !this.busy;
   }
 
   // State for the UI.
 
   currentState() {
-    const {engine, shape} = this;
+    const {engine, shape, references} = this;
     const history = shape ? shape.history : engine.history;
     return {
       fatal: this.fatal,
@@ -227,6 +244,9 @@ export class Sketch {
                        equal: Boolean(shape.guides.current.equal), pressure: this.shapePressure},
       mask: {visible: engine.mask.visible, inverted: engine.mask.inverted, empty: engine.mask.tiles.size === 0},
       editingMask: engine.editingMask,
+      images: references.list.length,
+      adjustingImages: this.adjustingImages,
+      image: references.current && {opacity: references.current.opacity},
     };
   }
 
@@ -267,8 +287,18 @@ export class Sketch {
     }
   }
 
+  setSeeThrough(seeThrough) {
+    if (seeThrough !== this.seeThrough) {
+      this.seeThrough = seeThrough;
+      this.context.configure({device: this.device, format: this.format,
+                              alphaMode: seeThrough ? 'premultiplied' : 'opaque'});
+    }
+  }
+
   draw() {
     this.frame = 0;
+    // Browsers can show an opaque canvas sooner, so only use another when needed.
+    this.setSeeThrough(this.references.list.length > 0 && !this.exporting);
     const {canvas, view, engine} = this;
     if (this.shape && this.shape.stale) {
       this.previewShape();
@@ -276,7 +306,9 @@ export class Sketch {
     const {visible, inverted} = engine.mask;
     engine.draw(this.context.getCurrentTexture().createView(), canvas.width, canvas.height, view,
                 {layers: this.exporting ? engine.layers : engine.withOnion(ONION_SKIN),
-                 tint: !visible ? 0 : engine.editingMask ? EDITING_TINT : TINT, inverted});
+                 tint: !visible ? 0 : engine.editingMask ? EDITING_TINT : TINT, inverted,
+                 paper: !this.seeThrough});
+    this.placeImages();
     this.placeCursor();
     this.placeSelection();
     this.placeGuide();
@@ -289,7 +321,7 @@ export class Sketch {
   // placeCursor outlines what the tool would touch.
   placeCursor() {
     const size = this.toolSettings[this.tool].size * this.view.scale * this.cssScale();
-    const shown = this.pointer && !this.exporting && !this.shape && size >= 6;
+    const shown = this.pointer && !this.exporting && !this.shape && !this.adjustingImages && size >= 6;
     this.cursor.hidden = !shown;
     if (shown) {
       const x = this.pointer.x * this.cssScale() - size / 2;
@@ -297,6 +329,12 @@ export class Sketch {
       this.cursor.style.width = this.cursor.style.height = size + 'px';
       this.cursor.style.transform = `translate(${x}px, ${y}px)`;
     }
+  }
+
+  placeImages() {
+    const {references} = this;
+    this.referenceView.draw(this.exporting ? [] : references.list, this.adjustingImages && references.current,
+                            p => this.toScreen(p), this.view.scale * this.cssScale());
   }
 
   placeSelection() {
@@ -319,7 +357,7 @@ export class Sketch {
       ...place,
       pen: this.dragged ? null : pen,
       line: follower && follower.line || null,
-      adjust: this.adjustGuide && !this.shape,
+      adjust: this.adjustGuide && !this.shape && !this.adjustingImages,
     });
     this.shapeOverlay.draw(this.shape && this.shape.guides, {...place, pen: null, line: null, adjust: true});
   }
@@ -349,6 +387,19 @@ export class Sketch {
     }
     const world = this.view.toWorld(x, y);
     return this.editing.onPath(world.x, world.y, ON_PATH / this.cssScale() / this.view.scale);
+  }
+
+  // imagePartAt returns the {image, corner} at a position in canvas pixels, where
+  // corner is null unless it is one of the selected image's, or null.
+  imagePartAt(x, y) {
+    const {current} = this.references;
+    const scale = this.cssScale();
+    const corner = !current ? -1 : handleAt(cornersOf(current).map(p => this.toScreen(p)), x * scale, y * scale);
+    if (corner >= 0) {
+      return {image: current, corner};
+    }
+    const image = this.references.at(this.view.toWorld(x, y));
+    return image ? {image, corner: null} : null;
   }
 
   // Taps on the guide.  startPress returns the tap that this press follows, if it
@@ -391,9 +442,15 @@ export class Sketch {
         this.pointer = x === undefined ? null : {x, y};
         this.placeCursor();
         this.placeGuide();
+        if (this.adjustingImages) {
+          return x !== undefined && this.imagePartAt(x, y) !== null;
+        }
         return x !== undefined && !this.drawing && this.guidePointAt(x, y) !== undefined;
       },
       grab: (x, y) => {
+        if (this.adjustingImages) {
+          return this.grabImage(x, y);
+        }
         if (!this.canAdjust()) {
           return false;
         }
@@ -440,6 +497,10 @@ export class Sketch {
         return true;
       },
       dragTo: (x, y) => {
+        if (this.dragged.image) {
+          this.dragImage(x, y);
+          return;
+        }
         const guides = this.editing;
         if (!guides.current) {
           return;
@@ -464,6 +525,10 @@ export class Sketch {
         this.guideMoved();
       },
       drop: () => {
+        if (this.dragged.image) {
+          this.dropImage();
+          return;
+        }
         const {before, target, extending} = this.dragged;
         const {moved, double} = this.press;
         this.dragged = null;
@@ -486,7 +551,7 @@ export class Sketch {
           dragStart = {};
           return;
         }
-        if (this.busy || this.shape || !this.canDraw()) {
+        if (this.busy || this.shape || this.adjustingImages || !this.canDraw()) {
           return;
         }
         this.drawing = true;
@@ -641,6 +706,7 @@ export class Sketch {
       return;  // Shapes need a brush.
     }
     this.tool = tool;
+    this.adjustingImages = false;
     this.toolChanged();
   }
 
@@ -682,6 +748,7 @@ export class Sketch {
     if (this.tool === 'fill') {
       this.tool = 'pencil';
     }
+    this.adjustingImages = false;
     const guides = new Guides();
     guides.use(kind, this.visibleArea());
     this.shape = {guides, history: new History(() => {}, 0), stale: true};
@@ -734,6 +801,134 @@ export class Sketch {
   // Only for paths.
   toggleClosed() {
     this.editGuide(guides => guides.toggleClosed());
+  }
+
+  // Reference images.
+
+  // adjustImages chooses whether the pen moves images, or draws.
+  adjustImages(adjusting) {
+    if (this.shape || this.exporting || this.busy || this.drawing || this.dragged) {
+      return;
+    }
+    this.adjustingImages = adjusting;
+    this.lastTap = null;
+    this.redraw();
+    this.emit();
+  }
+
+  // changeImages makes an undoable change to the list of images.
+  changeImages(list) {
+    this.recordImages(this.references.list, list);
+    this.references.list = list;
+  }
+
+  recordImages(before, after) {
+    const entry = {kind: 'other', before, after, restore: list => {
+      this.references.list = list;
+    }};
+    this.engine.history.push(entry);
+    return entry;
+  }
+
+  pickImages() {
+    return this.whileBusy('Adding images…', async () => this.addPictures(await pickPictures()));
+  }
+
+  // addImages adds files that were pasted or dropped.
+  addImages(files) {
+    return this.whileBusy('Adding images…', () => this.addPictures(files));
+  }
+
+  async addPictures(files) {
+    if (files.length === 0) {
+      return;
+    }
+    if (this.shape || this.exporting) {
+      throw new Error('Finish what you’re doing before adding images.');
+    }
+    const area = this.visibleArea();
+    const added = [];
+    for (const file of files) {
+      const picture = await importPicture(file);
+      const place = placeIn(area, this.view.scale, picture.element);
+      const shift = added.length * IMAGE_SPACING / this.cssScale() / this.view.scale;
+      added.push({...picture, ...place, x: place.x + shift, y: place.y + shift, opacity: 1});
+    }
+    this.changeImages([...this.references.list, ...added]);
+    this.references.selected = added.at(-1).id;
+    this.adjustingImages = true;
+    this.changed();
+  }
+
+  removeImage() {
+    this.edit(() => {
+      const {current, list} = this.references;
+      if (!current) {
+        return false;
+      }
+      this.changeImages(list.filter(image => image !== current));
+    });
+  }
+
+  // setImageOpacity changes the selected image.  Later changes undo along with this
+  // one, until finishImageOpacity.
+  setImageOpacity(opacity) {
+    this.edit(() => {
+      const {references, engine: {history}} = this;
+      if (!references.current) {
+        return false;
+      }
+      const before = references.list;
+      references.update(references.selected, {opacity});
+      if (this.opacityChange && this.opacityChange === history.done.at(-1) && this.opacityChange.after === before) {
+        this.opacityChange.after = references.list;
+      } else {
+        this.opacityChange = this.recordImages(before, references.list);
+      }
+    });
+  }
+
+  finishImageOpacity() {
+    this.opacityChange = null;
+  }
+
+  // grabImage selects what is at a position in canvas pixels, and returns whether
+  // there was anything.
+  grabImage(x, y) {
+    if (this.busy) {
+      return false;
+    }
+    const part = this.imagePartAt(x, y);
+    this.references.selected = part && part.image.id;
+    if (part) {
+      this.startPress(x, y);
+      this.dragged = {...part, ...this.view.toWorld(x, y), before: this.references.list};
+    }
+    this.redraw();
+    this.emit();
+    return Boolean(part);
+  }
+
+  dragImage(x, y) {
+    if (!this.movePress(x, y)) {
+      return;  // Don't let a tap nudge the image.
+    }
+    const {image, corner} = this.dragged;
+    const world = this.view.toWorld(x, y);
+    const dx = world.x - this.dragged.x;
+    const dy = world.y - this.dragged.y;
+    this.references.update(image.id, corner === null ? {x: image.x + dx, y: image.y + dy} :
+        scaledBy(image, corner, dx, dy, this.view.scale * this.cssScale()));
+    this.redraw();
+  }
+
+  dropImage() {
+    const {before} = this.dragged;
+    this.dragged = null;
+    if (this.references.list !== before) {
+      this.recordImages(before, this.references.list);
+      this.changed();
+    }
   }
 
   // The mask.
@@ -985,6 +1180,7 @@ export class Sketch {
     this.engine.replaceSketch([layer], layer);
     Object.assign(this.view, new View());
     this.guides.load(null);
+    this.references.load([]);
     this.replaced(null);
     this.redraw();
     this.emit();
@@ -995,6 +1191,7 @@ export class Sketch {
     this.saveTarget = target;
     this.exporting = null;
     this.shape = null;
+    this.adjustingImages = false;
     this.message = '';
     this.autosave.enable();
     this.autosave.changed();
@@ -1008,9 +1205,10 @@ export class Sketch {
       }
       const picked = await pickSketch();
       if (picked) {
-        const {view, guides} = await readSketch(this.engine, picked.file);
+        const {view, guides, images} = await readSketch(this.engine, picked.file);
         Object.assign(this.view, view);
         this.guides.load(guides);
+        this.references.load(images);
         this.replaced(picked.target);
       }
     });
@@ -1022,7 +1220,7 @@ export class Sketch {
       const target = (!askWhere && this.saveTarget) ||
           await pickSaveTarget(this.saveTarget ? this.saveTarget.name : 'sketch.websketch', FILE_TYPES.sketch);
       if (target) {
-        await target.write(await writeSketch(this.engine, this.view, this.guides));
+        await target.write(await writeSketch(this.engine, this.view, this.guides, this.references.list));
         this.saveTarget = target;
         this.unsaved = false;
       }
@@ -1042,6 +1240,7 @@ export class Sketch {
       this.say('Apply or cancel the shape before exporting.');
     } else if (!this.drawing) {
       this.exporting = {rect: null};
+      this.adjustingImages = false;
       this.message = '';
       this.redraw();
       this.emit();

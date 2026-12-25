@@ -165,6 +165,5 @@ fn present(@builtin(position) position: vec4f) -> @location(0) vec4f {
   // sheet pixels, so that they stay crisp rather than blurring together.
   let boundary = floor(p + 0.5);
   p = boundary + clamp((p - boundary) * max(screen.scale, 1.0), vec2f(-0.5), vec2f(0.5));
-  let color = textureSampleLevel(flat_sheet, linear_sampler, p / vec2f(textureDimensions(flat_sheet)), 0.0);
-  return vec4f(color.rgb, 1.0);
+  return textureSampleLevel(flat_sheet, linear_sampler, p / vec2f(textureDimensions(flat_sheet)), 0.0);
 }

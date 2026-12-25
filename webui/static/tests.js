@@ -11,6 +11,7 @@ import {openGPU} from './gpu.js';
 import {clipLine} from './guide-overlay.js';
 import {Guides, linesFrom, shapeOf} from './guides.js';
 import {attachInput, tiltOf} from './input.js';
+import {References, cornersOf, importPicture, placeIn, scaledBy} from './references.js';
 import {readHeader, readSketch, writeSketch} from './sketch-file.js';
 import {Spray} from './spray.js';
 import {StrokePath} from './stroke-path.js';
@@ -1147,11 +1148,11 @@ test('animation is saved, in files and by autosave', async () => {
   equal(describe(opened, opened), want, 'opened');
 
   const name = 'test-' + crypto.randomUUID();
-  const saver = new Autosave(engine, new View(), new Guides(), () => {}, name);
+  const saver = new Autosave(engine, new View(), new Guides(), new References(), () => {}, name);
   await saver.start();
   await saver.save();
   const restored = await Engine.create(device, FORMAT);
-  const loader = new Autosave(restored, new View(), new Guides(), () => {}, name);
+  const loader = new Autosave(restored, new View(), new Guides(), new References(), () => {}, name);
   loader.database = saver.database;
   await loader.restore();
   equal(describe(restored, restored), want, 'restored');
@@ -1198,13 +1199,13 @@ test('solid tiles and the mask are saved, in files and by autosave', async () =>
                       (await screenshot(opened, new View(), 600, 600)).bytes) === 0, 'it looks different');
 
   const name = 'test-' + crypto.randomUUID();
-  const saver = new Autosave(engine, new View(), new Guides(), () => {}, name);
+  const saver = new Autosave(engine, new View(), new Guides(), new References(), () => {}, name);
   await saver.start();
   await saver.save();
   const stored = saver.savedTiles.size;
   equal(stored, want.tiles - 4 + 1, 'stored tiles');
   const restored = await Engine.create(device, FORMAT);
-  const loader = new Autosave(restored, new View(), new Guides(), () => {}, name);
+  const loader = new Autosave(restored, new View(), new Guides(), new References(), () => {}, name);
   loader.database = saver.database;
   await loader.restore();
   equal(describe(restored), want, 'restored');
@@ -1241,6 +1242,122 @@ test('a saved file opens as the same sketch, and drawing during the save is left
   equal(engine.heldTiles.length, 0, 'tiles still held');
 });
 
+// testPicture resolves to a reference image that is red on its left half and blue
+// on the right.
+async function testPicture(width, height) {
+  const canvas = new OffscreenCanvas(width, height);
+  const context = canvas.getContext('2d');
+  context.fillStyle = '#ff0000';
+  context.fillRect(0, 0, width / 2, height);
+  context.fillStyle = '#0000ff';
+  context.fillRect(width / 2, 0, width / 2, height);
+  return importPicture(new File([await canvas.convertToBlob()], 'test.png'));
+}
+
+test('pictures are opened, shrunk if they are huge, and refused if they aren’t pictures', async () => {
+  const {element: small} = await testPicture(60, 30);
+  equal([small.naturalWidth, small.naturalHeight], [60, 30], 'small');
+  const {element: huge} = await testPicture(8192, 100);
+  equal([huge.naturalWidth, huge.naturalHeight], [4096, 50], 'huge');
+  const error = await importPicture(new File(['not a picture'], 'x.png')).then(() => null, err => err);
+  check(error && error.message.includes('x.png'), 'text was accepted');
+});
+
+test('reference images are placed in view, picked from the top, and scaled from a corner', () => {
+  const area = {x: 100, y: 200, width: 1000, height: 500};
+  equal(placeIn(area, 1, {naturalWidth: 100, naturalHeight: 50}), {x: 550, y: 425, width: 100, height: 50}, 'small');
+  equal(placeIn(area, 1, {naturalWidth: 4000, naturalHeight: 1000}), {x: 350, y: 387.5, width: 500, height: 125}, 'big');
+  equal(placeIn(area, 4, {naturalWidth: 100, naturalHeight: 40}), {x: 587.5, y: 445, width: 25, height: 10}, 'zoomed in');
+
+  const references = new References();
+  references.load([{id: 'a', x: 0, y: 0, width: 100, height: 100}, {id: 'b', x: 50, y: 50, width: 100, height: 100}]);
+  equal([[10, 10], [75, 75], [120, 120], [120, 10]].map(([x, y]) => (references.at({x, y}) || {}).id),
+        ['a', 'b', 'b', undefined], 'picked');
+
+  const image = {x: 10, y: 20, width: 200, height: 100};
+  for (let corner = 0; corner < 4; corner++) {
+    const from = cornersOf(image)[corner];
+    const fixed = cornersOf(image)[(corner + 2) % 4];
+    for (const factor of [0.5, 3]) {
+      const scaled = scaledBy(image, corner, (from.x - fixed.x) * (factor - 1), (from.y - fixed.y) * (factor - 1), 1);
+      equal([scaled.width, scaled.height, cornersOf(scaled)[(corner + 2) % 4]], [200 * factor, 100 * factor, fixed],
+            `corner ${corner} by ${factor}`);
+    }
+    // Dragged past the opposite corner.
+    const least = scaledBy(image, corner, (fixed.x - from.x) * 2, (fixed.y - from.y) * 2, 1);
+    equal([least.width, least.height, cornersOf(least)[(corner + 2) % 4]], [32, 16, fixed], `corner ${corner} too far`);
+  }
+});
+
+test('without paper, only what is drawn is opaque', async () => {
+  const engine = await Engine.create(device, FORMAT);
+  drawLine(engine, [[20, 50], [80, 50]], 1, makeBrush('pencil', {size: 30, color: '#000000', opacity: 1}));
+  engine.endStroke();
+  const alphas = async options => {
+    const texture = device.createTexture({size: [100, 100], format: FORMAT,
+                                          usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC});
+    engine.draw(texture.createView(), 100, 100, new View(), options);
+    const buffer = device.createBuffer({size: 512 * 100, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ});
+    const encoder = device.createCommandEncoder();
+    encoder.copyTextureToBuffer({texture}, {buffer, bytesPerRow: 512}, [100, 100]);
+    device.queue.submit([encoder.finish()]);
+    await buffer.mapAsync(GPUMapMode.READ);
+    const bytes = new Uint8Array(buffer.getMappedRange());
+    return [bytes[512 * 50 + 50 * 4 + 3], bytes[512 * 5 + 50 * 4 + 3]];
+  };
+  equal(await alphas({}), [255, 255], 'with paper');
+  equal(await alphas({paper: false}), [255, 0], 'without paper');
+});
+
+test('reference images are saved, in files and by autosave', async () => {
+  const engine = await sampleSketch();
+  const references = new References();
+  references.load([{...await testPicture(60, 30), x: -5.5, y: 7, width: 120, height: 60, opacity: 0.5},
+                   {...await testPicture(20, 40), x: 1, y: 2, width: 20, height: 40, opacity: 1}]);
+  const describe = list => Promise.all(list.map(async ({x, y, width, height, opacity, blob, element}) =>
+    [x, y, width, height, opacity, element.naturalWidth, element.naturalHeight, blob.type,
+     Array.from(new Uint8Array(await blob.arrayBuffer())).join()]));
+  const want = await describe(references.list);
+
+  const file = await writeSketch(engine, new View(), new Guides(), references.list);
+  const opened = await Engine.create(device, FORMAT);
+  equal(await describe((await readSketch(opened, file)).images), want, 'opened');
+  await sameSketch(engine, opened);
+
+  // Damage only the last image, which ends the file.
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  bytes.fill(0, bytes.length - references.list[1].blob.size);
+  const other = await Engine.create(device, FORMAT);
+  const layers = other.layers;
+  const error = await readSketch(other, new Blob([bytes])).then(() => null, err => err);
+  check(error && other.layers === layers, 'a damaged image was accepted, or changed the sketch');
+
+  const name = 'test-' + crypto.randomUUID();
+  const saver = new Autosave(engine, new View(), new Guides(), references, () => {}, name);
+  await saver.start();
+  await saver.save();
+  const restore = async () => {
+    const restored = new References();
+    const loader = new Autosave(await Engine.create(device, FORMAT), new View(), new Guides(), restored, () => {}, name);
+    loader.database = saver.database;
+    await loader.restore();
+    return restored;
+  };
+  equal(await describe((await restore()).list), want, 'restored');
+  // Removing an image cleans it up, and undoing that saves it again.
+  const {list} = references;
+  const stored = saver.savedTiles.size;
+  references.list = list.slice(1);
+  await saver.save();
+  equal(saver.savedTiles.size, stored - 1, 'stored after removing one');
+  equal(await describe((await restore()).list), want.slice(1), 'restored after removing one');
+  references.list = list;
+  await saver.save();
+  equal(await describe((await restore()).list), want, 'restored after undoing');
+  saver.database.close();
+  indexedDB.deleteDatabase(name);
+});
+
 test('damaged files are refused, and leave the sketch alone', async () => {
   const guides = new Guides();
   guides.use('bezier', AREA);
@@ -1267,8 +1384,17 @@ test('damaged files are refused, and leave the sketch alone', async () => {
     'not a sketch': new Blob(['x'.repeat(5000)]),
     'too few drawings': withHeader(h => { h.layers[0].drawings = []; }),
     'frames out of order': withHeader(h => { h.timeline.frames = [3, 1]; }),
+    'image without data': withHeader(h => {
+      h.images = [{x: 0, y: 0, width: 1, height: 1, opacity: 1, type: 'image/png', offsets: [0, 1e9]}];
+    }),
+    'image with no size': withHeader(h => {
+      h.images = [{x: 0, y: 0, width: 0, height: 1, opacity: 1, type: 'image/png', offsets: [0, 10]}];
+    }),
+    'unknown kind of image': withHeader(h => {
+      h.images = [{x: 0, y: 0, width: 1, height: 1, opacity: 1, type: 'image/svg+xml', offsets: [0, 10]}];
+    }),
     'missing frame': withHeader(h => { h.timeline.active = 5; }),
-    'newer version': withHeader(h => { h.version = 4; }),
+    'newer version': withHeader(h => { h.version = 5; }),
     'other tile size': withHeader(h => { h.tileSize = 128; }),
     'no layers': withHeader(h => { h.layers = []; }),
     'bad active layer': withHeader(h => { h.activeLayer = 9; }),
@@ -1305,7 +1431,8 @@ test('autosave restores the sketch, and only writes what changed', async () => {
   const engine = await sampleSketch();
   const guides = new Guides();
   guides.use('circle', AREA);
-  const autosave = new Autosave(engine, new View(), guides, (status, message) => statuses.push(message || status), name);
+  const autosave = new Autosave(engine, new View(), guides, new References(),
+                                (status, message) => statuses.push(message || status), name);
   check(!await autosave.start(), 'restored a sketch from nowhere');
   await autosave.save();
 
@@ -1339,7 +1466,8 @@ test('autosave restores the sketch, and only writes what changed', async () => {
   equal([statuses.at(-1), autosave.timer], ['saved', 0], 'status after flushing');
 
   // The first one still holds the lock on the name, as another tab would.
-  const other = new Autosave(await Engine.create(device, FORMAT), new View(), new Guides(), () => {}, name);
+  const other = new Autosave(await Engine.create(device, FORMAT), new View(), new Guides(), new References(), () => {},
+                             name);
   check(!await other.start() && !other.enabled, 'two tabs are saving to the same place');
   other.database = autosave.database;
   check(await other.restore(), 'nothing was restored');

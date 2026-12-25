@@ -87,6 +87,21 @@ const ShapePanel = ({state, sketch}) => {
              e(Button, {label: 'Draw the shape (Enter)', onClick: () => sketch.applyShape()}, '✓ Apply')));
 };
 
+const ImagePanel = ({state, sketch}) => {
+  const {image} = state;
+  return e('section', {className: 'panel bottom', 'aria-label': 'Reference images'},
+           e('p', {}, image ? 'Drag the image to move it, or a corner to scale it.' :
+             state.images > 0 ? 'Tap an image to select it.' : 'There are no reference images.'),
+           image ? e(Slider, {label: 'Image opacity', text: percent(image.opacity), value: image.opacity, min: 0.1, max: 1,
+                              onChange: opacity => sketch.setImageOpacity(opacity),
+                              onDone: () => sketch.finishImageOpacity()}) : null,
+           e('div', {className: 'pair'},
+             e(Button, {label: 'Add reference images', onClick: () => sketch.pickImages()}, 'Add'),
+             e(Button, {label: 'Remove the selected image (Delete)', disabled: !image,
+                        onClick: () => sketch.removeImage()}, 'Remove'),
+             e(Button, {label: 'Go back to drawing (Esc)', onClick: () => sketch.adjustImages(false)}, 'Done')));
+};
+
 const LayerRow = ({layer, active, sketch}) => {
   const [name, setName] = React.useState(null);  // The new name, while editing.
   const finish = () => {
@@ -213,6 +228,20 @@ const GuideOptions = ({state, sketch}) => {
              e(Button, {label: 'Go back to a simple curve', onClick: () => sketch.startPathOver()}, 'Start over')));
 };
 
+const ImageOptions = ({state, sketch, close}) =>
+  e('section', {'aria-label': 'Reference images'},
+    e('h2', {}, 'Reference images'),
+    e('div', {className: 'pair'},
+      e(Button, {label: 'Add images to draw from', disabled: Boolean(state.shape), onClick: () => {
+        close();
+        sketch.pickImages();
+      }}, 'Add'),
+      e(Button, {label: 'Move, scale or remove images (I)', pressed: state.adjustingImages,
+                 disabled: Boolean(state.shape) || state.images === 0, onClick: () => {
+                   close();
+                   sketch.adjustImages(!state.adjustingImages);
+                 }}, 'Adjust')));
+
 // Menu holds everything that isn't needed all the time.
 const Menu = ({open, setOpen, ...props}) => {
   const close = () => setOpen(false);
@@ -223,7 +252,8 @@ const Menu = ({open, setOpen, ...props}) => {
              e(Button, {label: 'Menu', 'aria-expanded': open, 'aria-controls': 'menu', onClick: () => setOpen(!open)},
                props.state.updateReady ? '☰ Menu •' : '☰ Menu')),
            open ? e('div', {id: 'menu', className: 'panel menu'},
-                    e(FileOptions, {...props, close}), e(GuideOptions, props), e(ZoomOptions, props)) : null);
+                    e(FileOptions, {...props, close}), e(ImageOptions, {...props, close}),
+                    e(GuideOptions, props), e(ZoomOptions, props)) : null);
 };
 
 const ExportPanel = ({state, sketch}) => {
@@ -278,7 +308,14 @@ function shortcut(ev, sketch) {
   case '0': sketch.zoomTo(1); return true;
   case 's': sketch.toggleSnap(); return true;
   case 'g': sketch.toggleAdjustGuide(); return true;
-  case 'delete': case 'backspace': sketch.removePoint(); return true;
+  case 'delete': case 'backspace':
+    if (sketch.adjustingImages) {
+      sketch.removeImage();
+    } else {
+      sketch.removePoint();
+    }
+    return true;
+  case 'i': sketch.adjustImages(!sketch.adjustingImages); return true;
   case ',': sketch.stepFrame(-1); return true;
   case '.': sketch.stepFrame(1); return true;
   case 'm': sketch.editMask(!sketch.engine.editingMask); return true;
@@ -297,16 +334,19 @@ function shortcut(ev, sketch) {
       sketch.cancelExport();
       return true;
     }
+    if (sketch.adjustingImages) {
+      sketch.adjustImages(false);
+      return true;
+    }
   }
   return false;
 }
 
 const App = () => {
-  const canvasRef = React.useRef(null);
-  const cursorRef = React.useRef(null);
-  const selectionRef = React.useRef(null);
-  const guideRef = React.useRef(null);
-  const shapeRef = React.useRef(null);
+  const elements = React.useRef({}).current;  // See Sketch.start.
+  const [refs] = React.useState(() => Object.fromEntries(
+      ['canvas', 'cursor', 'selection', 'imageLayer', 'imageFrame', 'guideLayer', 'shapeLayer'].map(name =>
+        [name, element => { elements[name] = element; }])));
   const [sketch, setSketch] = React.useState(null);
   const [state, setState] = React.useState(null);
   const [error, setError] = React.useState('');
@@ -315,8 +355,7 @@ const App = () => {
   React.useEffect(() => {
     let running = null;
     let unmounted = false;
-    Sketch.start(canvasRef.current, cursorRef.current, selectionRef.current, guideRef.current,
-                 shapeRef.current, setState).then(started => {
+    Sketch.start({...elements}, setState).then(started => {
       if (unmounted) {
         started.stop();
         return;
@@ -344,8 +383,30 @@ const App = () => {
         ev.preventDefault();
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    // Pictures can also be pasted, or dropped on the page.
+    const addFrom = data => {
+      const files = Array.from(data.files).filter(({type}) => type.startsWith('image/'));
+      if (files.length > 0) {
+        sketch.addImages(files);
+      }
+      return files.length > 0;
+    };
+    const onPaste = ev => {
+      if (addFrom(ev.clipboardData)) {
+        ev.preventDefault();
+      }
+    };
+    // Otherwise the browser leaves the page to show the file.
+    const onDragOver = ev => ev.preventDefault();
+    const onDrop = ev => {
+      ev.preventDefault();
+      if (!addFrom(ev.dataTransfer) && ev.dataTransfer.files.length > 0) {
+        sketch.say('Only pictures can be dropped here. Use Open for sketches.');
+      }
+    };
+    const listeners = {keydown: onKeyDown, paste: onPaste, dragover: onDragOver, drop: onDrop};
+    Object.entries(listeners).forEach(([type, fn]) => window.addEventListener(type, fn));
+    return () => Object.entries(listeners).forEach(([type, fn]) => window.removeEventListener(type, fn));
   }, [sketch, menuOpen]);
 
   const fatal = error || (state && state.fatal);
@@ -353,15 +414,18 @@ const App = () => {
   const props = {state, sketch};
   const animating = ready && !state.editingMask && state.layers.find(({id}) => id === state.activeLayer).animated;
   return e(React.Fragment, {},
-           e('canvas', {ref: canvasRef, className: 'sketch-canvas'}),
-           e('svg', {ref: guideRef, className: 'guide-layer', 'aria-hidden': true}),
-           e('svg', {ref: shapeRef, className: 'guide-layer shape', 'aria-hidden': true}),
-           e('div', {ref: selectionRef, className: 'selection', hidden: true}),
-           e('div', {ref: cursorRef, className: 'brush-cursor', hidden: true}),
+           e('div', {ref: refs.imageLayer, className: 'image-layer', 'aria-hidden': true}),
+           e('canvas', {ref: refs.canvas, className: 'sketch-canvas'}),
+           e('svg', {ref: refs.guideLayer, className: 'guide-layer', 'aria-hidden': true}),
+           e('svg', {ref: refs.shapeLayer, className: 'guide-layer shape', 'aria-hidden': true}),
+           e('div', {ref: refs.imageFrame, className: 'image-frame', hidden: true}),
+           e('div', {ref: refs.selection, className: 'selection', hidden: true}),
+           e('div', {ref: refs.cursor, className: 'brush-cursor', hidden: true}),
            ready ? e('div', {inert: state.busy ? '' : undefined, className: animating ? 'animating' : ''},
                      e(ToolPanel, props), e(LayerPanel, props),
                      animating ? e(TimelinePanel, {...props, Button}) : null,
                      state.shape ? e(ShapePanel, props) : null,
+                     state.adjustingImages ? e(ImagePanel, props) : null,
                      state.exporting ? e(ExportPanel, props) : e(Menu, {open: menuOpen, setOpen: setMenuOpen, ...props})) :
              null,
            e('div', {className: 'messages', role: 'status'},
