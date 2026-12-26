@@ -22,10 +22,10 @@ const MAX_QUERIES = 4096;
 // is made of: line segments, or dabs.
 const SHAPES = {
   line: {
-    floats: 7,
+    floats: 9,
     bounds: ({a, b, ra, rb, softness}) => ({a, b, reach: Math.max(ra, rb) + softness}),
-    write: ({a, b, ra, rb, softness}, left, top, out) =>
-      out.push(a.x - left, a.y - top, ra, b.x - left, b.y - top, rb, softness),
+    write: ({a, b, ra, rb, sa, sb, softness}, left, top, out) =>
+      out.push(a.x - left, a.y - top, ra, sa, b.x - left, b.y - top, rb, sb, softness),
   },
   spray: {
     floats: 6,
@@ -34,6 +34,9 @@ const SHAPES = {
       out.push(dab.x - left, dab.y - top, dab.axisX, dab.axisY, dab.minor, dab.alpha),
   },
 };
+
+// How much the strength of a line changes in one mark.
+const MAX_STRENGTH_STEP = 0.01;
 
 const FLOATS_PER_PLACED_TILE = 6;
 const FLOATS_PER_TINT = 8;
@@ -64,6 +67,27 @@ class VertexBuffer {
     this.device.queue.writeBuffer(this.buffer, 0, data);
     return this.buffer;
   }
+}
+
+// lineMarks returns the marks for a segment of a line.  Its round ends would show
+// where the strength changes, so each mark only changes it a little.
+function lineMarks(brush, {a, b}) {
+  const ends = [a, b].map(({x, y, p}) => ({x, y, r: brush.radius(p), s: brush.strength(p)}));
+  const count = Math.max(1, Math.ceil(Math.abs(ends[1].s - ends[0].s) / MAX_STRENGTH_STEP));
+  const at = i => {
+    const point = {};
+    for (const field of ['x', 'y', 'r', 's']) {
+      point[field] = i === count ? ends[1][field] : ends[0][field] + (ends[1][field] - ends[0][field]) * i / count;
+    }
+    return point;
+  };
+  const marks = [];
+  for (let i = 0; i < count; i++) {
+    const from = at(i);
+    const to = at(i + 1);
+    marks.push({a: from, b: to, ra: from.r, rb: to.r, sa: from.s, sb: to.s, softness: brush.softness});
+  }
+  return marks;
 }
 
 export class Engine {
@@ -104,7 +128,7 @@ export class Engine {
 
     const names = ['line', 'spray', 'merge', 'shrinkTile', 'shrinkMask', 'composite', 'tint', 'present', 'presentRGBA'];
     const built = await Promise.all([
-      marks('line', segments, SHAPES.line.floats, [3, 3, 1], strongest),
+      marks('line', segments, SHAPES.line.floats, [4, 4, 1], strongest),
       marks('spray', dabs, SHAPES.spray.floats, [2, 2, 2], buildUp),
       fullscreen('merge', 'rgba8unorm'),
       fullscreen('shrink', 'rgba8unorm'),
@@ -213,8 +237,7 @@ export class Engine {
 
   addSegments(segments) {
     const {brush, spray, pending} = this.stroke;
-    const marks = spray ? spray.add(segments) : segments.map(
-        ({a, b}) => ({a, b, ra: brush.radius(a.p), rb: brush.radius(b.p), softness: brush.softness}));
+    const marks = spray ? spray.add(segments) : segments.flatMap(segment => lineMarks(brush, segment));
     for (const mark of marks) {
       pending.push(mark);
     }

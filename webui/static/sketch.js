@@ -100,7 +100,7 @@ export class Sketch {
     this.press = null;         // {x, y, moved} of the press on the guide, in canvas pixels.
     this.lastTap = null;       // {x, y, time, node}, where node is an index or null.
 
-    this.tool = 'pencil';
+    this.tool = 'pen';
     this.color = '#212121';
     this.toolSettings = {};
     for (const [tool, {size, opacity}] of Object.entries(TOOLS)) {
@@ -746,7 +746,7 @@ export class Sketch {
       return;
     }
     if (this.tool === 'fill') {
-      this.tool = 'pencil';
+      this.tool = 'pen';
     }
     this.adjustingImages = false;
     const guides = new Guides();

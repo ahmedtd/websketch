@@ -36,7 +36,8 @@ Files, export, reference images, guides and zoom are in the menu at the top righ
 - **Move:** hold a pen barrel button, the middle or right mouse button, or the
   space bar, and drag. The wheel and one finger also work.
 - **Zoom:** Ctrl and the wheel, pinch, `+` and `-`, or `0` for 100%.
-- **Tools:** `P` pencil, `E` eraser, `A` airbrush. `[` and `]` change the size.
+- **Tools:** `P` pen, `N` pencil, `E` eraser, `A` airbrush. `[` and `]` change the
+  size. Pressing harder makes the pencil darker as well as wider, for roughing in.
 - **Fill:** `F`, then tap an area to color it. Lines on every visible layer are its
   edges, but only the selected layer changes. The area has to be closed.
 - **Shapes:** `R` rectangle, `O` ellipse, `C` curve. Drag the handles to change the

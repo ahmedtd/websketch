@@ -4,16 +4,16 @@
 const TILE_SIZE = 256.0;
 
 struct Segment {
-  // Each end is x, y, radius.
-  @location(0) a: vec3f,
-  @location(1) b: vec3f,
+  // Each end is x, y, radius, strength.
+  @location(0) a: vec4f,
+  @location(1) b: vec4f,
   @location(2) softness: f32,
 }
 
 struct Varyings {
   @builtin(position) position: vec4f,
-  @location(0) @interpolate(flat) a: vec3f,
-  @location(1) @interpolate(flat) b: vec3f,
+  @location(0) @interpolate(flat) a: vec4f,
+  @location(1) @interpolate(flat) b: vec4f,
   @location(2) @interpolate(flat) softness: f32,
 }
 
@@ -35,5 +35,6 @@ fn fragment(v: Varyings) -> @location(0) vec4f {
   let t = clamp(dot(from_a, along) / max(dot(along, along), 1e-6), 0.0, 1.0);
   let distance = length(from_a - along * t);
   let radius = mix(v.a.z, v.b.z, t);
-  return vec4f(1.0 - smoothstep(radius - v.softness, radius + v.softness, distance));
+  let strength = mix(v.a.w, v.b.w, t);
+  return vec4f(strength * (1.0 - smoothstep(radius - v.softness, radius + v.softness, distance)));
 }

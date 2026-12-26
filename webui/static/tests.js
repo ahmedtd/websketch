@@ -39,11 +39,11 @@ function check(condition, what) {
 let device;
 const FORMAT = 'bgra8unorm';
 
-const PENCIL = makeBrush('pencil', {size: 4, color: '#212121', opacity: 1});
+const PEN = makeBrush('pen', {size: 4, color: '#212121', opacity: 1});
 const ERASER = makeBrush('eraser', {size: 60});
 const AIRBRUSH = makeBrush('airbrush', {size: 100, color: '#000000', opacity: 1});
 
-function drawLine(engine, points, pressure = 0.5, brush = PENCIL) {
+function drawLine(engine, points, pressure = 0.5, brush = PEN) {
   engine.beginStroke(brush);
   for (const [x, y] of points) {
     engine.extendStroke(x, y, pressure);
@@ -150,7 +150,7 @@ test('a line has a solid core, a soft edge, and no seam between tiles', async ()
   drawLine(engine, [[200, 100.5], [300, 100.5]]);
   engine.endStroke();
   const {dark} = await screenshot(engine, new View(), 400, 200);
-  const solid = 255 - Math.round(PENCIL.color[0] * 255);
+  const solid = 255 - Math.round(PEN.color[0] * 255);
   for (let x = 210; x < 290; x++) {
     check(Math.abs(dark(x, 100) - solid) <= 1, `core at x=${x} is ${dark(x, 100)}, not ${solid}`);
     equal(dark(x, 98), dark(210, 98), `edge at x=${x}`);
@@ -172,7 +172,7 @@ test('crossing itself does not darken the edge of a stroke', async () => {
 });
 
 test('pressing harder widens the line slightly', () => {
-  const ratio = PENCIL.radius(1) / PENCIL.radius(0);
+  const ratio = PEN.radius(1) / PEN.radius(0);
   check(ratio > 1.2 && ratio < 2.5, `width changes by ${ratio}`);
 });
 
@@ -362,7 +362,7 @@ test('fingers move the view, but a palm’s touches are undone', () => {
 
 test('the eraser removes marks, with a soft edge, from one layer only', async () => {
   const engine = await Engine.create(device, FORMAT);
-  drawLine(engine, [[128.5, 20], [128.5, 236]], 1, makeBrush('pencil', {size: 40, color: '#000000', opacity: 1}));
+  drawLine(engine, [[128.5, 20], [128.5, 236]], 1, makeBrush('pen', {size: 40, color: '#000000', opacity: 1}));
   engine.endStroke();
   drawLine(engine, [[20, 128.5], [236, 128.5]], 1, ERASER);
   engine.addSegments(engine.stroke.path.finish());
@@ -411,7 +411,7 @@ test('undo and redo go back and forth through strokes and layers', async () => {
     () => { drawLine(engine, [[10, 10], [200, 10]]); engine.endStroke(); },
     () => { drawLine(engine, [[10, 10], [200, 200]], 0.5, AIRBRUSH); engine.endStroke(); },
     () => engine.addLayer('Second'),
-    () => { drawLine(engine, [[200, 10], [10, 200]], 0.8, makeBrush('pencil', {size: 30, color: '#ff0000', opacity: 0.5})); engine.endStroke(); },
+    () => { drawLine(engine, [[200, 10], [10, 200]], 0.8, makeBrush('pen', {size: 30, color: '#ff0000', opacity: 0.5})); engine.endStroke(); },
     () => engine.moveLayer(-1),
     () => engine.deleteLayer(),
   ];
@@ -435,7 +435,7 @@ test('tiles are all accounted for after undoing, redrawing and starting over', a
   engine.history.maxTiles = 5;
   const slots = () => engine.tilePool.pages.length * 64 - engine.tilePool.free.length;
   for (let i = 0; i < 60; i++) {
-    drawLine(engine, [[100, 100 + i], [300, 100 + i]], 1, i % 7 === 3 ? ERASER : PENCIL);
+    drawLine(engine, [[100, 100 + i], [300, 100 + i]], 1, i % 7 === 3 ? ERASER : PEN);
     engine.endStroke();
     if (i % 5 === 0) { engine.undo(); }
     if (i % 10 === 0) { engine.addLayer('More'); }
@@ -779,7 +779,7 @@ test('shapes are drawn with exact corners, and no mark where they close', async 
   shapes.use('rectangle', AREA);
   shapes.movePoint(0, 50.5, 50.5);
   shapes.movePoint(2, 150.5, 150.5);
-  engine.beginStroke(PENCIL);
+  engine.beginStroke(PEN);
   engine.strokeAlong(shapes.outline(), 0.5);
   check(engine.endStroke(), 'nothing was drawn');
   let {dark} = await screenshot(engine, new View(), 200, 200);
@@ -802,8 +802,8 @@ test('shapes are drawn with exact corners, and no mark where they close', async 
 
 const RED = [1, 0, 0];
 
-// drawBox outlines a box with a pencil.
-function drawBox(engine, x0, y0, x1, y1, brush = PENCIL) {
+// drawBox outlines a box with a pen.
+function drawBox(engine, x0, y0, x1, y1, brush = PEN) {
   engine.beginStroke(brush);
   engine.strokeAlong([[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]].map(([x, y]) => ({x, y})), 0.5);
   engine.endStroke();
@@ -861,7 +861,7 @@ test('a fill leaves no gap at soft edges, and can be filled again', async () => 
   const BLUE = [0, 0, 1];
   for (const separate of [false, true]) {
     const engine = await Engine.create(device, FORMAT);
-    drawBox(engine, 200.3, 50.4, 300.6, 150.7, makeBrush('pencil', {size: 6, color: '#000000', opacity: 1}));
+    drawBox(engine, 200.3, 50.4, 300.6, 150.7, makeBrush('pen', {size: 6, color: '#000000', opacity: 1}));
     if (separate) {
       // Color on a layer below the lines.
       const [ink] = engine.layers;
@@ -895,7 +895,7 @@ test('a partly opaque fill mixes with what is there', async () => {
 test('the mask protects what it covers, while drawing and after, and can be inverted', async () => {
   for (const inverted of [false, true]) {
     const engine = await Engine.create(device, FORMAT);
-    const wide = makeBrush('pencil', {size: 40, color: '#000000', opacity: 1});
+    const wide = makeBrush('pen', {size: 40, color: '#000000', opacity: 1});
     engine.editingMask = true;
     drawLine(engine, [[100, 60], [100, 180]], 0.5, wide);
     engine.endStroke();
@@ -952,7 +952,7 @@ test('fills stop at the mask, and can fill the mask itself', async () => {
 test('the tint shows exactly what is protected', async () => {
   const engine = await Engine.create(device, FORMAT);
   engine.editingMask = true;
-  drawLine(engine, [[300, 100], [301, 100]], 0.5, makeBrush('pencil', {size: 40, color: '#000000', opacity: 1}));
+  drawLine(engine, [[300, 100], [301, 100]], 0.5, makeBrush('pen', {size: 40, color: '#000000', opacity: 1}));
   for (const inverted of [false, true]) {
     for (const scale of [1, 0.25]) {
       const texture = device.createTexture({size: [600, 300], format: 'rgba8unorm',
@@ -1291,7 +1291,7 @@ test('reference images are placed in view, picked from the top, and scaled from 
 
 test('without paper, only what is drawn is opaque', async () => {
   const engine = await Engine.create(device, FORMAT);
-  drawLine(engine, [[20, 50], [80, 50]], 1, makeBrush('pencil', {size: 30, color: '#000000', opacity: 1}));
+  drawLine(engine, [[20, 50], [80, 50]], 1, makeBrush('pen', {size: 30, color: '#000000', opacity: 1}));
   engine.endStroke();
   const alphas = async options => {
     const texture = device.createTexture({size: [100, 100], format: FORMAT,
@@ -1356,6 +1356,54 @@ test('reference images are saved, in files and by autosave', async () => {
   equal(await describe((await restore()).list), want, 'restored after undoing');
   saver.database.close();
   indexedDB.deleteDatabase(name);
+});
+
+test('the pencil is thin and faint, or wider and darker with pressure, unlike the pen', async () => {
+  // How dark the middle of a level line is, and how wide it is at half of that.
+  const measure = async (strokes, tool = 'pencil', opacity = 1) => {
+    const engine = await Engine.create(device, FORMAT);
+    for (const [points, pressure] of strokes) {
+      drawLine(engine, points, pressure, makeBrush(tool, {size: 20, color: '#000000', opacity}));
+      engine.endStroke();
+    }
+    const {dark: darkness} = await screenshot(engine, new View(), 200, 100);
+    const middle = darkness(100, 50);
+    let width = 0;
+    for (let y = 0; y < 100; y++) {
+      width += darkness(100, y) > middle / 2 ? 1 : 0;
+    }
+    return {middle, width};
+  };
+  const line = [[20, 50], [180, 50]];
+  const [light, medium, hard] = await Promise.all([0.15, 0.5, 1].map(p => measure([[line, p]])));
+  check(light.middle > 15 && light.middle < 60, `a light touch gives ${light.middle}`);
+  check(medium.middle > 100 && medium.middle < 160, `a medium one gives ${medium.middle}`);
+  equal(hard.middle, 255, 'a hard one');
+  check(light.width < medium.width && medium.width < hard.width && hard.width < light.width * 2,
+        `widths are ${light.width}, ${medium.width}, ${hard.width}`);
+  equal((await measure([[line, 0.15]], 'pen')).middle, 255, 'a light touch of the pen');
+
+  const back = await measure([[[...line, ...line.toReversed()], 0.5]]);
+  check(Math.abs(back.middle - medium.middle) <= 1, 'one stroke darkened where it overlaps');
+  const twice = await measure([[line, 0.5], [line, 0.5]]);
+  check(twice.middle > medium.middle + 30, 'a second stroke didn’t darken the first');
+  const half = await measure([[line, 0.5]], 'pencil', 0.5);
+  check(Math.abs(half.middle - medium.middle / 2) <= 2, 'opacity doesn’t scale it');
+});
+
+test('the pencil fades evenly as the pressure changes', async () => {
+  const engine = await Engine.create(device, FORMAT);
+  engine.beginStroke(makeBrush('pencil', {size: 20, color: '#000000', opacity: 1}));
+  for (let i = 0; i <= 20; i++) {
+    engine.extendStroke(20 + i * 20, 50, i / 20);
+  }
+  engine.endStroke();
+  const {dark: darkness} = await screenshot(engine, new View(), 440, 100);
+  for (let x = 30; x < 410; x++) {
+    const step = darkness(x, 50) - darkness(x - 1, 50);
+    check(step >= 0 && step <= 3, `it jumps by ${step} at ${x}`);
+  }
+  check(darkness(30, 50) < 30 && darkness(410, 50) > 230, 'it doesn’t go from light to dark');
 });
 
 test('damaged files are refused, and leave the sketch alone', async () => {

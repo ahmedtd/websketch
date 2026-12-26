@@ -6,7 +6,7 @@ import {loadShader, openGPU} from './gpu.js';
 const SIZE = 256;
 
 // OVER accumulates coverage like repeated passes of an airbrush.  MAX keeps the
-// strongest coverage, like a pencil that doesn't darken where it overlaps.
+// strongest coverage, like a pen that doesn't darken where it overlaps.
 const OVER = {srcFactor: 'one', dstFactor: 'one-minus-src', operation: 'add'};
 const MAX = {srcFactor: 'one', dstFactor: 'one', operation: 'max'};
 
